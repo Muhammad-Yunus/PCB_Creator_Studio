@@ -82,13 +82,29 @@ export const SchematicViewer: React.FC<SchematicViewerProps> = ({
             <div className="flex items-start gap-2.5 text-red-800">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <div>
-                <h3 className="text-[13px] font-semibold">
-                  KiCad Build Blocked — {errors.length} Library / Compatibility Error(s)
-                </h3>
-                <p className="text-[11.5px] text-red-700 mt-0.5">
-                  No schematic or fallback graphics were generated. Fix the incompatible symbols,
-                  footprints, pins, or KiCad library paths below and run Build again.
-                </p>
+                {(() => {
+                  const isCliFailure = errors.some((e) =>
+                    e.code.startsWith('KICAD_SCH_EXPORT') ||
+                    e.code.startsWith('KICAD_PCB_EXPORT') ||
+                    e.code === 'KICAD_ERC_FAILED' ||
+                    e.code === 'KICAD_DRC_FAILED' ||
+                    e.code === 'KICAD_CLI_MISSING'
+                  );
+                  return (
+                    <>
+                      <h3 className="text-[13px] font-semibold">
+                        {isCliFailure
+                          ? `KiCad CLI Export / Check Failed — ${errors.length} Error(s)`
+                          : `KiCad Build Blocked — ${errors.length} Library / Compatibility Error(s)`}
+                      </h3>
+                      <p className="text-[11.5px] text-red-700 mt-0.5">
+                        {isCliFailure
+                          ? 'Real KiCad libraries were checked, but kicad-cli failed to load or export the generated file below. No fallback graphics were shown.'
+                          : 'No schematic or fallback graphics were generated. Fix the incompatible symbols, footprints, pins, or KiCad library paths below and run Build again.'}
+                      </p>
+                    </>
+                  );
+                })()}
               </div>
             </div>
 

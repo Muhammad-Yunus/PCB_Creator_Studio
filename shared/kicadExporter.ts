@@ -440,7 +440,7 @@ export function generateStrictKiCadArtifacts(
       // Put a neat readable local net label on the left horizontal leg away from the lane corner
       const lblX = snap127((dp.a.x + Math.min(laneX, dp.b.x)) / 2);
       schLabels.push(
-        `  (label "${dp.netName}" (at ${fmt(lblX)} ${fmt(dp.a.y)} 0) (effects (font (size 0.9 0.9)) (justify center bottom)) (uuid "${newUuid()}"))`
+        `  (label "${dp.netName}" (at ${fmt(lblX)} ${fmt(dp.a.y)} 0) (effects (font (size 0.9 0.9)) (justify bottom)) (uuid "${newUuid()}"))`
       );
     });
   }
