@@ -533,27 +533,56 @@ fi
 # ----------------------------- STEP 6: atopile (Opsional) ---------------------
 log_step "Pengecekan CLI Opsional: atopile"
 
-if command -v atopile >/dev/null 2>&1; then
-  log_ok "atopile terdeteksi: $(atopile --version 2>/dev/null || echo 'ok') ($(command -v atopile))"
+ATOPILE_BIN=""
+for cand in "$(command -v atopile 2>/dev/null || true)" "${REPO_ROOT}/.venv/bin/atopile" "${HOME}/.local/bin/atopile"; do
+  if [[ -n "${cand}" && -x "${cand}" ]]; then
+    ATOPILE_BIN="${cand}"
+    break
+  fi
+done
+
+if [[ -n "${ATOPILE_BIN}" ]]; then
+  log_ok "atopile terdeteksi: $("${ATOPILE_BIN}" --version 2>/dev/null | head -n1 || echo 'ok') (${ATOPILE_BIN})"
 elif [[ ${SKIP_ATOPILE} -eq 1 ]]; then
   log_info "[--skip-atopile] Melewati atopile opsional."
   SKIPPED+=("atopile (--skip-atopile)")
 else
   log_info "atopile belum terpasang (opsional — aplikasi tetap memakai built-in IR compiler tanpa atopile)."
-  if [[ -n "${PY_BIN}" ]] && "${PY_BIN}" -m pip --version >/dev/null 2>&1; then
+  if command -v pipx >/dev/null 2>&1; then
     if ask_confirm \
-      "atopile CLI (Opsional)" \
-      "Digunakan jika ingin menjalankan build_pipeline.py dengan compiler eksternal atopile." \
-      "atopile (Python package via pip --user)" \
+      "atopile CLI (Opsional via pipx)" \
+      "Digunakan jika ingin menjalankan build_pipeline.py dengan compiler eksternal atopile (aman untuk PEP 668 / Python 3.11+)." \
+      "atopile (isolated virtualenv oleh pipx)" \
       "~80 - 150 MB" \
-      "${PY_BIN} -m pip install --user atopile"; then
-      if run_traced "Instal atopile (pip --user)" "${PY_BIN}" -m pip install --user atopile; then
-        INSTALLED+=("atopile (pip --user)")
+      "pipx install atopile"; then
+      if run_traced "Instal atopile (pipx)" pipx install atopile; then
+        ATOPILE_BIN="$(command -v atopile 2>/dev/null || echo "${HOME}/.local/bin/atopile")"
+        INSTALLED+=("atopile (pipx)")
+      fi
+    fi
+  elif [[ -n "${PY_BIN}" ]] && "${PY_BIN}" -m venv --help >/dev/null 2>&1; then
+    VENV_DIR="${REPO_ROOT}/.venv"
+    if ask_confirm \
+      "atopile CLI (Opsional via .venv proyek)" \
+      "Python sistem memakai proteksi PEP 668 (externally-managed). Instalasi dilakukan aman di virtualenv terisolasi tanpa mengubah Python sistem." \
+      "atopile (di ${VENV_DIR})" \
+      "~80 - 150 MB" \
+      "${PY_BIN} -m venv \"${VENV_DIR}\" && \"${VENV_DIR}/bin/pip\" install atopile"; then
+      if [[ ! -x "${VENV_DIR}/bin/pip" ]]; then
+        run_traced "Membuat virtualenv ${VENV_DIR}" "${PY_BIN}" -m venv "${VENV_DIR}"
+      fi
+      if [[ -x "${VENV_DIR}/bin/pip" ]]; then
+        if run_traced "Instal atopile di .venv" "${VENV_DIR}/bin/pip" install atopile; then
+          ATOPILE_BIN="${VENV_DIR}/bin/atopile"
+          INSTALLED+=("atopile (.venv)")
+        fi
+      else
+        log_warn "pip di dalam ${VENV_DIR} tidak tersedia. Pastikan paket 'python3-venv' sudah terpasang (sudo apt install python3-venv)."
       fi
     fi
   else
-    log_info "pip tidak tersedia; atopile opsional dilewati."
-    SKIPPED+=("atopile (pip tidak tersedia)")
+    log_info "pipx maupun python3-venv belum tersedia; atopile opsional dilewati. (Jika ingin memasang nanti: sudo apt install pipx && pipx install atopile)"
+    SKIPPED+=("atopile (pipx/python3-venv tidak tersedia)")
   fi
 fi
 
@@ -577,7 +606,11 @@ if [[ -n "${KICAD_BIN}" ]]; then
 else
   log_info "  kicad-cli : TIDAK ADA (target: KiCad ${TARGET_KICAD_MAJOR})"
 fi
-command -v atopile >/dev/null 2>&1 && log_info "  atopile   : $(command -v atopile)" || log_info "  atopile   : tidak terpasang (opsional)"
+if [[ -n "${ATOPILE_BIN}" ]]; then
+  log_info "  atopile   : ${ATOPILE_BIN}"
+else
+  log_info "  atopile   : tidak terpasang (opsional)"
+fi
 log_info "  installed : ${#INSTALLED[@]} | skipped: ${#SKIPPED[@]} | warnings: ${#WARNINGS[@]} | errors: ${#ERRORS[@]}"
 log_info "  log file  : ${LOG_FILE}"
 log_info "======================================================"
