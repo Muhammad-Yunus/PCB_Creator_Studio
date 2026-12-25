@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { KiCadValidationIssue } from '../shared/types.ts';
 
 export interface KiCadCliResult {
   available: boolean;
@@ -40,7 +41,6 @@ function discoverWindowsKiCadBins(): string[] {
         .readdirSync(root, { withFileTypes: true })
         .filter((d) => d.isDirectory())
         .map((d) => d.name)
-        // Sort descending so 10.x always wins over 9.x / 8.x
         .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
 
       for (const verDir of entries) {
@@ -84,7 +84,6 @@ function buildCandidates(): string[] {
     );
   }
 
-  // Deduplicate while preserving priority order (KICAD_CLI_PATH -> PATH -> KiCad 10 -> older fallback)
   return Array.from(new Set(list));
 }
 
@@ -131,24 +130,52 @@ export function detectKiCadCli(): KiCadCliResult {
     isTargetVersion: false,
     reason:
       process.platform === 'win32'
-        ? 'kicad-cli.exe (KiCad 10) tidak ditemukan. Jalankan scripts\\install.bat atau atur KICAD_CLI_PATH di file .env (misal: C:\\Program Files\\KiCad\\10.0\\bin\\kicad-cli.exe).'
-        : 'kicad-cli (KiCad 10) tidak terpasang di lingkungan ini. Jalankan ./scripts/install.sh secara lokal atau atur KICAD_CLI_PATH di file .env untuk mengaktifkan ekspor SVG, ERC, DRC, dan Gerber native.',
+        ? 'kicad-cli.exe (KiCad 10) not found. Run scripts\\install.bat or set KICAD_CLI_PATH in .env.'
+        : 'kicad-cli (KiCad 10) is not installed on this host. Run ./scripts/install.sh locally or set KICAD_CLI_PATH in .env.',
   };
 }
 
 export interface NativeKiCadBuildOutput {
   ranNative: boolean;
+  ok: boolean;
   version?: string | null;
+  majorVersion?: number | null;
   schSvgPath?: string;
   pcbSvgPath?: string;
   ercJsonPath?: string;
   drcJsonPath?: string;
   messages: string[];
+  errors: KiCadValidationIssue[];
+}
+
+function runStep(
+  bin: string,
+  args: string[],
+  label: string
+): { ok: boolean; stderr: string; stdout: string } {
+  try {
+    const stdout = execFileSync(bin, args, {
+      timeout: 30000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, stdout: (stdout || '').trim(), stderr: '' };
+  } catch (err: unknown) {
+    const e = err as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string };
+    const stderr = e.stderr ? String(e.stderr).trim() : '';
+    const stdout = e.stdout ? String(e.stdout).trim() : '';
+    return {
+      ok: false,
+      stdout,
+      stderr: stderr || e.message || `${label} failed with non-zero exit code`,
+    };
+  }
 }
 
 /**
- * Safely executes native KiCad 10 `kicad-cli` without shell interpolation when installed.
- * Produces genuine KiCad SVG exports, ERC, and DRC reports directly inside `projects/<slug>/build/`.
+ * Executes native `kicad-cli` strictly — zero silent fallbacks.
+ * Any non-zero exit code or missing output SVG is surfaced as an explicit KiCadValidationIssue,
+ * and failed SVG outputs are removed so stale images are never shown.
  */
 export function runNativeKiCadCli(
   projectBuildDir: string,
@@ -158,7 +185,15 @@ export function runNativeKiCadCli(
   if (!status.available || !status.executable) {
     return {
       ranNative: false,
-      messages: [status.reason || 'kicad-cli (KiCad 10) unavailable'],
+      ok: false,
+      messages: [status.reason || 'kicad-cli unavailable'],
+      errors: [
+        {
+          code: 'KICAD_CLI_MISSING',
+          severity: 'error',
+          message: status.reason || 'kicad-cli is not installed on this host.',
+        },
+      ],
     };
   }
 
@@ -168,82 +203,88 @@ export function runNativeKiCadCli(
   const svgDir = path.join(projectBuildDir, 'svg');
   fs.mkdirSync(svgDir, { recursive: true });
 
-  const messages: string[] = [
-    `Using kicad-cli ${status.version || 'unknown'} (${bin})`,
-  ];
+  const messages: string[] = [`Using kicad-cli ${status.version || 'unknown'} (${bin})`];
+  const errors: KiCadValidationIssue[] = [];
+
   if (status.majorVersion !== null && status.majorVersion !== TARGET_KICAD_MAJOR) {
-    messages.push(
-      `Warning: target is KiCad ${TARGET_KICAD_MAJOR}, but detected v${status.version}. Proceeding with backward-compatible S-expression files.`
-    );
+    messages.push(`Warning: detected KiCad v${status.version} (target is KiCad ${TARGET_KICAD_MAJOR}).`);
   }
 
   const out: NativeKiCadBuildOutput = {
     ranNative: true,
+    ok: true,
     version: status.version,
+    majorVersion: status.majorVersion,
     messages,
+    errors,
   };
 
-  try {
-    execFileSync(bin, ['sch', 'export', 'svg', '--output', svgDir, schFile], {
-      timeout: 25000,
-      stdio: 'pipe',
+  // 1. Schematic SVG Export
+  const schSvg = path.join(svgDir, `${slug}.svg`);
+  if (fs.existsSync(schSvg)) fs.rmSync(schSvg, { force: true });
+  const schRes = runStep(bin, ['sch', 'export', 'svg', '--output', svgDir, schFile], 'sch export svg');
+  if (!schRes.ok || !fs.existsSync(schSvg) || fs.statSync(schSvg).size === 0) {
+    if (fs.existsSync(schSvg)) fs.rmSync(schSvg, { force: true });
+    errors.push({
+      code: 'KICAD_SCH_EXPORT_FAILED',
+      severity: 'error',
+      target: `${slug}.kicad_sch`,
+      message: `kicad-cli sch export svg failed: ${schRes.stderr || 'no SVG produced'}`,
     });
-    const schSvg = path.join(svgDir, `${slug}.svg`);
-    if (fs.existsSync(schSvg)) {
-      out.schSvgPath = schSvg;
-      messages.push(`Exported schematic SVG (${path.basename(schSvg)})`);
-    }
-  } catch (err) {
-    messages.push(`sch export svg failed: ${err instanceof Error ? err.message : String(err)}`);
+  } else {
+    out.schSvgPath = schSvg;
+    messages.push(`Exported real schematic SVG (${path.basename(schSvg)})`);
   }
 
-  try {
-    const pcbSvg = path.join(svgDir, `${slug}_pcb.svg`);
-    execFileSync(
-      bin,
-      [
-        'pcb',
-        'export',
-        'svg',
-        '--layers',
-        'F.Cu,B.Cu,F.SilkS,Edge.Cuts',
-        '--output',
-        pcbSvg,
-        pcbFile,
-      ],
-      { timeout: 25000, stdio: 'pipe' }
-    );
-    if (fs.existsSync(pcbSvg)) {
-      out.pcbSvgPath = pcbSvg;
-      messages.push(`Exported PCB SVG (${path.basename(pcbSvg)})`);
-    }
-  } catch (err) {
-    messages.push(`pcb export svg failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  try {
-    const ercPath = path.join(projectBuildDir, 'kicad_erc.json');
-    execFileSync(bin, ['sch', 'erc', '--format', 'json', '--output', ercPath, schFile], {
-      timeout: 25000,
-      stdio: 'pipe',
+  // 2. PCB SVG Export
+  const pcbSvg = path.join(svgDir, `${slug}_pcb.svg`);
+  if (fs.existsSync(pcbSvg)) fs.rmSync(pcbSvg, { force: true });
+  const pcbRes = runStep(
+    bin,
+    ['pcb', 'export', 'svg', '--layers', 'F.Cu,B.Cu,F.SilkS,Edge.Cuts', '--output', pcbSvg, pcbFile],
+    'pcb export svg'
+  );
+  if (!pcbRes.ok || !fs.existsSync(pcbSvg) || fs.statSync(pcbSvg).size === 0) {
+    if (fs.existsSync(pcbSvg)) fs.rmSync(pcbSvg, { force: true });
+    errors.push({
+      code: 'KICAD_PCB_EXPORT_FAILED',
+      severity: 'error',
+      target: `${slug}.kicad_pcb`,
+      message: `kicad-cli pcb export svg failed: ${pcbRes.stderr || 'no SVG produced'}`,
     });
-    if (fs.existsSync(ercPath)) out.ercJsonPath = ercPath;
-  } catch {
-    const ercPath = path.join(projectBuildDir, 'kicad_erc.json');
-    if (fs.existsSync(ercPath)) out.ercJsonPath = ercPath;
+  } else {
+    out.pcbSvgPath = pcbSvg;
+    messages.push(`Exported real PCB SVG (${path.basename(pcbSvg)})`);
   }
 
-  try {
-    const drcPath = path.join(projectBuildDir, 'kicad_drc.json');
-    execFileSync(bin, ['pcb', 'drc', '--format', 'json', '--output', drcPath, pcbFile], {
-      timeout: 25000,
-      stdio: 'pipe',
+  // 3. ERC JSON report
+  const ercPath = path.join(projectBuildDir, 'kicad_erc.json');
+  const ercRes = runStep(bin, ['sch', 'erc', '--format', 'json', '--output', ercPath, schFile], 'sch erc');
+  if (fs.existsSync(ercPath)) {
+    out.ercJsonPath = ercPath;
+  } else if (!ercRes.ok) {
+    errors.push({
+      code: 'KICAD_ERC_FAILED',
+      severity: 'error',
+      target: `${slug}.kicad_sch`,
+      message: `kicad-cli sch erc failed: ${ercRes.stderr}`,
     });
-    if (fs.existsSync(drcPath)) out.drcJsonPath = drcPath;
-  } catch {
-    const drcPath = path.join(projectBuildDir, 'kicad_drc.json');
-    if (fs.existsSync(drcPath)) out.drcJsonPath = drcPath;
   }
 
+  // 4. DRC JSON report
+  const drcPath = path.join(projectBuildDir, 'kicad_drc.json');
+  const drcRes = runStep(bin, ['pcb', 'drc', '--format', 'json', '--output', drcPath, pcbFile], 'pcb drc');
+  if (fs.existsSync(drcPath)) {
+    out.drcJsonPath = drcPath;
+  } else if (!drcRes.ok) {
+    errors.push({
+      code: 'KICAD_DRC_FAILED',
+      severity: 'error',
+      target: `${slug}.kicad_pcb`,
+      message: `kicad-cli pcb drc failed: ${drcRes.stderr}`,
+    });
+  }
+
+  out.ok = errors.length === 0;
   return out;
 }

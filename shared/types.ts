@@ -291,6 +291,26 @@ export interface ProjectSummary {
   folderExists: boolean;
 }
 
+export interface KiCadValidationIssue {
+  code: string;
+  severity: 'error' | 'warning';
+  module?: string;
+  target?: string;
+  message: string;
+  hint?: string;
+}
+
+export interface KiCadBuildStatus {
+  validated: boolean;
+  errors: KiCadValidationIssue[];
+  symbolDir: string | null;
+  footprintDir: string | null;
+  schSvgAvailable: boolean;
+  pcbSvgAvailable: boolean;
+  schSource: string | null;
+  pcbSource: string | null;
+}
+
 export interface ProjectFullState {
   project: ProjectSummary;
   dslCode: string;
@@ -300,6 +320,7 @@ export interface ProjectFullState {
   logs: ConsoleLogRecord[];
   buildRuns: BuildRunRecord[];
   pinLocks: Record<number, boolean>;
+  kicadStatus: KiCadBuildStatus;
 }
 
 export interface BackendCapabilities {
@@ -308,6 +329,8 @@ export interface BackendCapabilities {
   kicadCli: boolean;
   kicadVersion?: string | null;
   kicadReason?: string;
+  kicadSymbolDir?: string | null;
+  kicadFootprintDir?: string | null;
   atopile: boolean;
   compiler: string;
   projectsRoot: string;

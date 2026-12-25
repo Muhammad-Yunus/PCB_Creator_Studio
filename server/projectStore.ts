@@ -7,9 +7,11 @@ import {
   DEFAULT_INDUSTRIAL_DSL,
   compileDslToIR,
 } from '../shared/dslCompiler.ts';
-import { generateKiCadArtifacts } from '../shared/kicadExporter.ts';
+import { generateStrictKiCadArtifacts } from '../shared/kicadExporter.ts';
 import { solvePcbFromIR } from '../shared/pcbSolver.ts';
 import type {
+  KiCadBuildStatus,
+  KiCadValidationIssue,
   ProjectFileEntry,
   ProjectFullState,
   ProjectSummary,
@@ -26,7 +28,8 @@ import {
   dbSetPinLock,
   dbUpsertProject,
 } from './db.ts';
-import { runNativeKiCadCli } from './kicadCliRunner.ts';
+import { detectKiCadCli, runNativeKiCadCli } from './kicadCliRunner.ts';
+import { discoverKiCadLibraryDirs, resolveKiCadAssets } from './kicadLibraryResolver.ts';
 
 export const PROJECTS_ROOT = path.resolve(process.cwd(), 'projects');
 
@@ -65,11 +68,105 @@ function appendBuildLogFile(slug: string, line: string): void {
   fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${line}\n`, 'utf8');
 }
 
-function writeProjectArtifacts(
+/**
+ * Deletes stale KiCad outputs and SVGs so the workspace NEVER displays outdated
+ * or misleading artifacts after a failed strict validation/build.
+ */
+function clearStaleKiCadOutputs(buildDir: string, slug: string): void {
+  const staleFiles = [
+    path.join(buildDir, `${slug}.kicad_sch`),
+    path.join(buildDir, `${slug}.kicad_pcb`),
+    path.join(buildDir, `${slug}.kicad_dru`),
+    path.join(buildDir, 'kicad_erc.json'),
+    path.join(buildDir, 'kicad_drc.json'),
+    path.join(buildDir, 'svg', `${slug}.svg`),
+    path.join(buildDir, 'svg', `${slug}_pcb.svg`),
+  ];
+  for (const f of staleFiles) {
+    try {
+      if (fs.existsSync(f)) fs.rmSync(f, { force: true });
+    } catch {
+      // ignore unlink error
+    }
+  }
+}
+
+function writeValidationReport(
+  buildDir: string,
+  slug: string,
+  errors: KiCadValidationIssue[],
+  symbolDir: string | null,
+  footprintDir: string | null
+): void {
+  const errFile = resolveSafePath(buildDir, 'validation_errors.json');
+  fs.writeFileSync(
+    errFile,
+    JSON.stringify(
+      {
+        project: slug,
+        timestamp: new Date().toISOString(),
+        validated: errors.length === 0,
+        symbolDir,
+        footprintDir,
+        errorCount: errors.length,
+        errors,
+      },
+      null,
+      2
+    ) + '\n',
+    'utf8'
+  );
+}
+
+function readKiCadStatus(slug: string): KiCadBuildStatus {
+  const dir = getProjectDir(slug);
+  const buildDir = resolveSafePath(dir, 'build');
+  const kicadCli = detectKiCadCli();
+  const dirs = discoverKiCadLibraryDirs(kicadCli.executable);
+
+  const errFile = path.join(buildDir, 'validation_errors.json');
+  let errors: KiCadValidationIssue[] = [];
+  let validated = false;
+  if (fs.existsSync(errFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(errFile, 'utf8'));
+      errors = Array.isArray(parsed.errors) ? parsed.errors : [];
+      validated = Boolean(parsed.validated) && errors.length === 0;
+    } catch {
+      errors = [
+        {
+          code: 'KICAD_REPORT_CORRUPT',
+          severity: 'error',
+          message: 'build/validation_errors.json could not be parsed.',
+        },
+      ];
+    }
+  }
+
+  const schPath = path.join(buildDir, `${slug}.kicad_sch`);
+  const pcbPath = path.join(buildDir, `${slug}.kicad_pcb`);
+  const schSvg = path.join(buildDir, 'svg', `${slug}.svg`);
+  const pcbSvg = path.join(buildDir, 'svg', `${slug}_pcb.svg`);
+
+  const hasSch = fs.existsSync(schPath);
+  const hasPcb = fs.existsSync(pcbPath);
+
+  return {
+    validated: validated && hasSch && hasPcb,
+    errors,
+    symbolDir: dirs.symbolDir,
+    footprintDir: dirs.footprintDir,
+    schSvgAvailable: errors.length === 0 && fs.existsSync(schSvg),
+    pcbSvgAvailable: errors.length === 0 && fs.existsSync(pcbSvg),
+    schSource: hasSch && errors.length === 0 ? fs.readFileSync(schPath, 'utf8') : null,
+    pcbSource: hasPcb && errors.length === 0 ? fs.readFileSync(pcbPath, 'utf8') : null,
+  };
+}
+
+function writeProjectSources(
   slug: string,
   meta: { name: string; description: string; targetMcu: string },
-  dslCode: string,
-  writeBuildFiles: boolean
+  dslCode: string
 ) {
   const dir = getProjectDir(slug);
   const buildDir = resolveSafePath(dir, 'build');
@@ -81,7 +178,6 @@ function writeProjectArtifacts(
   const compiled = compileDslToIR(dslCode, slug, meta.targetMcu, pinLocks);
   const pcbLayout = solvePcbFromIR(compiled);
 
-  // Write canonical source & metadata files
   fs.writeFileSync(
     resolveSafePath(dir, 'project.json'),
     JSON.stringify(
@@ -126,17 +222,7 @@ function writeProjectArtifacts(
     'utf8'
   );
 
-  if (writeBuildFiles) {
-    const artifacts = generateKiCadArtifacts(compiled, pcbLayout);
-    fs.writeFileSync(resolveSafePath(buildDir, `${slug}.kicad_sch`), artifacts.schContent, 'utf8');
-    fs.writeFileSync(resolveSafePath(buildDir, `${slug}.kicad_pcb`), artifacts.pcbContent, 'utf8');
-    fs.writeFileSync(resolveSafePath(buildDir, `${slug}.kicad_dru`), artifacts.druContent, 'utf8');
-    fs.writeFileSync(resolveSafePath(buildDir, 'netlist.json'), artifacts.netlistJson, 'utf8');
-    fs.writeFileSync(resolveSafePath(buildDir, 'drc_report.json'), artifacts.drcReportJson, 'utf8');
-    fs.writeFileSync(resolveSafePath(buildDir, 'build_pipeline.py'), artifacts.buildPipelinePy, 'utf8');
-  }
-
-  return { compiled, pcbLayout };
+  return { compiled, pcbLayout, buildDir };
 }
 
 export function listProjectFiles(slug: string): ProjectFileEntry[] {
@@ -183,12 +269,8 @@ export function readProjectFile(slug: string, relativePath: string): { path: str
 export function ensureInitialProjects(): void {
   fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
   const existing = dbListProjects();
-  if (existing.length > 0) {
-    // Reconcile any missing project directories cleanly
-    return;
-  }
+  if (existing.length > 0) return;
 
-  // Also check if folders already exist on disk before seeding
   const diskFolders = fs
     .readdirSync(PROJECTS_ROOT, { withFileTypes: true })
     .filter((d) => d.isDirectory())
@@ -258,8 +340,8 @@ export function createProject(params: {
       ? DEFAULT_BLANK_DSL
       : DEFAULT_INDUSTRIAL_DSL;
 
-  const { compiled, pcbLayout } = writeProjectArtifacts(slug, { name, description, targetMcu }, dslCode, true);
-  const now = new Date().toISOString();
+  const { compiled, pcbLayout, buildDir } = writeProjectSources(slug, { name, description, targetMcu }, dslCode);
+  clearStaleKiCadOutputs(buildDir, slug);
 
   dbUpsertProject({
     slug,
@@ -270,26 +352,13 @@ export function createProject(params: {
     moduleCount: compiled.modules.length,
     drcErrors: pcbLayout.metrics.drcErrors + pcbLayout.metrics.ercErrors + pcbLayout.metrics.dslErrors,
     drcWarnings: pcbLayout.metrics.drcWarnings + pcbLayout.metrics.ercWarnings,
-    lastBuildAt: now,
+    lastBuildAt: null,
   });
 
-  const summaryMsg = `Initialized project folder projects/${slug}/ (${compiled.modules.length} modules, ${pcbLayout.metrics.totalNets} routable nets, ${pcbLayout.metrics.totalTrackLengthMm}mm routed).`;
-  dbInsertLog(slug, 'terminal', 'success', summaryMsg);
-  dbInsertLog(slug, 'output', 'info', `Wrote ${slug}.py, canvas.blocks.json, project.json, and build/* KiCad 10 artifacts.`);
-  appendBuildLogFile(slug, summaryMsg);
-
-  dbInsertBuildRun({
-    projectSlug: slug,
-    status: pcbLayout.metrics.drcErrors > 0 ? 'failed' : pcbLayout.metrics.drcWarnings > 0 ? 'warnings' : 'passed',
-    durationMs: 18,
-    netCount: pcbLayout.metrics.totalNets,
-    routedCount: pcbLayout.metrics.routedNets,
-    drcErrors: pcbLayout.metrics.drcErrors,
-    drcWarnings: pcbLayout.metrics.drcWarnings,
-    ercErrors: pcbLayout.metrics.ercErrors,
-    ercWarnings: pcbLayout.metrics.ercWarnings,
-    summary: `Initial compile: ${pcbLayout.metrics.routedNets}/${pcbLayout.metrics.totalNets} nets routed`,
-  });
+  const initMsg = `Initialized projects/${slug}/ (${compiled.modules.length} modules). Click Build to validate against real KiCad libraries.`;
+  dbInsertLog(slug, 'terminal', 'info', initMsg);
+  dbInsertLog(slug, 'output', 'info', `Wrote ${slug}.py, canvas.blocks.json, project.json.`);
+  appendBuildLogFile(slug, initMsg);
 
   return getProjectFullState(slug);
 }
@@ -297,9 +366,7 @@ export function createProject(params: {
 export function getProjectFullState(slug: string): ProjectFullState {
   const safeSlug = sanitizeSlug(slug);
   const row = dbGetProject(safeSlug);
-  if (!row) {
-    throw new Error(`Project "${safeSlug}" not found.`);
-  }
+  if (!row) throw new Error(`Project "${safeSlug}" not found.`);
   const dir = getProjectDir(safeSlug);
   const dslPath = resolveSafePath(dir, `${safeSlug}.py`);
   if (!fs.existsSync(dslPath)) {
@@ -331,6 +398,7 @@ export function getProjectFullState(slug: string): ProjectFullState {
     logs: dbGetLogs(safeSlug, 80),
     buildRuns: dbGetBuildRuns(safeSlug, 20),
     pinLocks,
+    kicadStatus: readKiCadStatus(safeSlug),
   };
 }
 
@@ -348,11 +416,10 @@ export function saveProjectDsl(
   }
 
   const mcu = targetMcu?.trim() || row.target_mcu;
-  const { compiled, pcbLayout } = writeProjectArtifacts(
+  const { compiled, pcbLayout } = writeProjectSources(
     safeSlug,
     { name: row.name, description: row.description, targetMcu: mcu },
-    dslCode,
-    false
+    dslCode
   );
 
   dbUpsertProject({
@@ -374,6 +441,13 @@ export function saveProjectDsl(
   return getProjectFullState(safeSlug);
 }
 
+/**
+ * Strict, zero-fallback build pipeline:
+ * 1. Compile DSL -> IR
+ * 2. Resolve EVERY symbol (.kicad_sym), footprint (.kicad_mod), pin, and pad from real installed KiCad libraries
+ * 3. If ANY check fails -> delete stale outputs, write build/validation_errors.json, log explicit errors, mark FAILED
+ * 4. If ALL real library checks pass -> emit verbatim KiCad files & execute real kicad-cli strictly
+ */
 export function runProjectBuild(slug: string): ProjectFullState {
   const started = Date.now();
   const safeSlug = sanitizeSlug(slug);
@@ -382,21 +456,100 @@ export function runProjectBuild(slug: string): ProjectFullState {
 
   const dir = getProjectDir(safeSlug);
   const dslCode = fs.readFileSync(resolveSafePath(dir, `${safeSlug}.py`), 'utf8');
-
-  const { compiled, pcbLayout } = writeProjectArtifacts(
+  const { compiled, pcbLayout, buildDir } = writeProjectSources(
     safeSlug,
     { name: row.name, description: row.description, targetMcu: row.target_mcu },
-    dslCode,
-    true
+    dslCode
   );
 
+  const kicadCli = detectKiCadCli();
+  const resolved = resolveKiCadAssets(compiled, kicadCli.executable);
+
+  const logBoth = (lvl: 'info' | 'success' | 'warn' | 'error' | 'cmd', txt: string) => {
+    dbInsertLog(safeSlug, 'terminal', lvl, txt);
+    dbInsertLog(safeSlug, 'output', lvl, txt);
+    appendBuildLogFile(safeSlug, txt);
+  };
+
+  logBoth('cmd', `[Stage 1/3] Parsed ${safeSlug}.py -> ${compiled.modules.length} module(s), ${pcbLayout.metrics.totalNets} net(s).`);
+  logBoth(
+    resolved.ok ? 'info' : 'error',
+    `[Stage 2/3] Strict KiCad library check: symbols=${resolved.symbolDir ?? 'NOT FOUND'}, footprints=${resolved.footprintDir ?? 'NOT FOUND'} -> ${resolved.ok ? 'PASS' : `${resolved.errors.length} ERROR(S)`}.`
+  );
+
+  // HARD FAIL on missing/incompatible KiCad symbols, footprints, pins, or pads — ZERO silent fallbacks!
+  if (!resolved.ok) {
+    clearStaleKiCadOutputs(buildDir, safeSlug);
+    writeValidationReport(buildDir, safeSlug, resolved.errors, resolved.symbolDir, resolved.footprintDir);
+
+    for (const err of resolved.errors) {
+      logBoth('error', `[${err.code}] ${err.module ? `${err.module}: ` : ''}${err.message}${err.hint ? ` (${err.hint})` : ''}`);
+    }
+
+    const durationMs = Math.max(1, Date.now() - started);
+    const summary = `BUILD BLOCKED: ${resolved.errors.length} real KiCad library compatibility error(s). No fake schematic/PCB files were generated.`;
+    logBoth('error', summary);
+
+    dbUpsertProject({
+      slug: safeSlug,
+      name: row.name,
+      description: row.description,
+      targetMcu: row.target_mcu,
+      netCount: pcbLayout.metrics.totalNets,
+      moduleCount: compiled.modules.length,
+      drcErrors: resolved.errors.length,
+      drcWarnings: pcbLayout.metrics.drcWarnings + pcbLayout.metrics.ercWarnings,
+      lastBuildAt: new Date().toISOString(),
+    });
+
+    dbInsertBuildRun({
+      projectSlug: safeSlug,
+      status: 'failed',
+      durationMs,
+      netCount: pcbLayout.metrics.totalNets,
+      routedCount: pcbLayout.metrics.routedNets,
+      drcErrors: resolved.errors.length,
+      drcWarnings: pcbLayout.metrics.drcWarnings,
+      ercErrors: pcbLayout.metrics.ercErrors,
+      ercWarnings: pcbLayout.metrics.ercWarnings,
+      summary,
+    });
+
+    return getProjectFullState(safeSlug);
+  }
+
+  // All real KiCad symbols, footprints, pins, and pads passed! Write REAL verbatim KiCad files.
+  const artifacts = generateStrictKiCadArtifacts(compiled, pcbLayout, resolved, kicadCli.majorVersion);
+  fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_sch`), artifacts.schContent, 'utf8');
+  fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_pcb`), artifacts.pcbContent, 'utf8');
+  fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_dru`), artifacts.druContent, 'utf8');
+  fs.writeFileSync(resolveSafePath(buildDir, 'netlist.json'), artifacts.netlistJson, 'utf8');
+  fs.writeFileSync(resolveSafePath(buildDir, 'drc_report.json'), artifacts.drcReportJson, 'utf8');
+  fs.writeFileSync(resolveSafePath(buildDir, 'build_pipeline.py'), artifacts.buildPipelinePy, 'utf8');
+
+  // Stage 3: Execute real kicad-cli strictly
+  const nativeRes = runNativeKiCadCli(buildDir, safeSlug);
+  for (const m of nativeRes.messages) {
+    logBoth('info', `[kicad-cli] ${m}`);
+  }
+  for (const err of nativeRes.errors) {
+    logBoth('error', `[${err.code}] ${err.message}`);
+  }
+
+  writeValidationReport(buildDir, safeSlug, nativeRes.errors, resolved.symbolDir, resolved.footprintDir);
+
   const durationMs = Math.max(1, Date.now() - started);
-  const totalErr = pcbLayout.metrics.drcErrors + pcbLayout.metrics.ercErrors + pcbLayout.metrics.dslErrors;
+  const totalErr = nativeRes.errors.length + pcbLayout.metrics.dslErrors;
   const totalWarn = pcbLayout.metrics.drcWarnings + pcbLayout.metrics.ercWarnings;
   const status: 'passed' | 'warnings' | 'failed' =
     totalErr > 0 ? 'failed' : totalWarn > 0 ? 'warnings' : 'passed';
 
-  const now = new Date().toISOString();
+  const summary =
+    totalErr > 0
+      ? `Build FAILED (${totalErr} error(s)) in ${durationMs}ms.`
+      : `Real KiCad build PASSED in ${durationMs}ms — exported real symbol/footprint schematic & PCB.`;
+  logBoth(status === 'failed' ? 'error' : status === 'warnings' ? 'warn' : 'success', `[Stage 3/3] ${summary}`);
+
   dbUpsertProject({
     slug: safeSlug,
     name: row.name,
@@ -406,31 +559,8 @@ export function runProjectBuild(slug: string): ProjectFullState {
     moduleCount: compiled.modules.length,
     drcErrors: totalErr,
     drcWarnings: totalWarn,
-    lastBuildAt: now,
+    lastBuildAt: new Date().toISOString(),
   });
-
-  const s1 = `[Stage 1/4] Parsed ${safeSlug}.py -> ${compiled.modules.length} modules, stripped ${compiled.strippedHeaders.length} breakout headers.`;
-  const s2 = `[Stage 2/4] Placement solved inside ${pcbLayout.boardWidthMm}x${pcbLayout.boardHeightMm}mm (${pcbLayout.metrics.componentCount} footprints, ${pcbLayout.metrics.totalPads} pads).`;
-  const s3 = `[Stage 3/4] Manhattan router: ${pcbLayout.metrics.routedNets}/${pcbLayout.metrics.totalNets} nets routed, ${pcbLayout.routedTracks.length} track chains, ${pcbLayout.vias.length} vias, ${pcbLayout.metrics.totalTrackLengthMm}mm total copper.`;
-  const s4 = `[Stage 4/4] Wrote build/${safeSlug}.{kicad_sch,kicad_pcb,kicad_dru}, netlist.json, drc_report.json, build_pipeline.py. Result: ${status.toUpperCase()} (${totalErr} errors, ${totalWarn} warnings) in ${durationMs}ms.`;
-
-  const buildDir = resolveSafePath(dir, 'build');
-  const nativeRes = runNativeKiCadCli(buildDir, safeSlug);
-  const sNative = nativeRes.ranNative
-    ? `[kicad-cli] ${nativeRes.messages.join(' | ')}`
-    : `[kicad-cli] Skipped native export: ${nativeRes.messages[0]}`;
-
-  for (const [lvl, txt] of [
-    ['cmd', s1],
-    ['info', s2],
-    ['info', s3],
-    [nativeRes.ranNative ? 'info' : 'warn', sNative],
-    [status === 'failed' ? 'error' : status === 'warnings' ? 'warn' : 'success', s4],
-  ] as const) {
-    dbInsertLog(safeSlug, 'terminal', lvl, txt);
-    dbInsertLog(safeSlug, 'output', lvl, txt);
-    appendBuildLogFile(safeSlug, txt);
-  }
 
   dbInsertBuildRun({
     projectSlug: safeSlug,
@@ -438,11 +568,11 @@ export function runProjectBuild(slug: string): ProjectFullState {
     durationMs,
     netCount: pcbLayout.metrics.totalNets,
     routedCount: pcbLayout.metrics.routedNets,
-    drcErrors: pcbLayout.metrics.drcErrors,
-    drcWarnings: pcbLayout.metrics.drcWarnings,
+    drcErrors: totalErr,
+    drcWarnings: totalWarn,
     ercErrors: pcbLayout.metrics.ercErrors,
     ercWarnings: pcbLayout.metrics.ercWarnings,
-    summary: s4,
+    summary,
   });
 
   return getProjectFullState(safeSlug);
@@ -494,6 +624,8 @@ export function resolveProjectRenderSvg(slug: string, kind: string): string | nu
   if (kind !== 'schematic.svg' && kind !== 'pcb.svg') {
     throw new Error('Invalid render artifact requested.');
   }
+  const status = readKiCadStatus(safeSlug);
+  if (status.errors.length > 0) return null;
   const dir = getProjectDir(safeSlug);
   const targetName = kind === 'schematic.svg' ? `${safeSlug}.svg` : `${safeSlug}_pcb.svg`;
   const svgPath = resolveSafePath(dir, 'build', 'svg', targetName);

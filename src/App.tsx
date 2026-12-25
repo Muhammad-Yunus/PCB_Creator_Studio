@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Boxes, Code2, Cpu, LayoutGrid, Loader2, RefreshCw } from 'lucide-react';
 import { compileDslToIR, serializeIRToDsl } from '../shared/dslCompiler.ts';
-import { generateKiCadArtifacts } from '../shared/kicadExporter.ts';
 import { solvePcbFromIR } from '../shared/pcbSolver.ts';
 import type {
   BackendCapabilities,
@@ -110,11 +109,6 @@ export default function App() {
     if (!compiled) return null;
     return solvePcbFromIR(compiled);
   }, [compiled]);
-
-  const kicadArtifacts = useMemo(() => {
-    if (!compiled || !pcbLayout) return null;
-    return generateKiCadArtifacts(compiled, pcbLayout);
-  }, [compiled, pcbLayout]);
 
   const persistDslImmediate = async (slug: string, code: string, note?: string, targetMcu?: string) => {
     if (saveTimerRef.current) {
@@ -377,12 +371,12 @@ export default function App() {
       }
       const built = await edaApi.buildProject(activeState.project.slug);
       applyLoadedState(built);
-      const errCount = built.pcbLayout.metrics.drcErrors + built.pcbLayout.metrics.ercErrors + built.pcbLayout.metrics.dslErrors;
-      setStatusLine(
-        errCount > 0
-          ? `Build finished with ${errCount} error(s) — saved to projects/${built.project.slug}/build/`
-          : `Build PASSED — wrote projects/${built.project.slug}/build/*`
-      );
+      const kErrCount = built.kicadStatus.errors.length;
+      if (kErrCount > 0) {
+        setStatusLine(`Build BLOCKED — ${kErrCount} real KiCad library/compatibility error(s)`);
+      } else {
+        setStatusLine(`Real KiCad build PASSED — verified projects/${built.project.slug}/build/*`);
+      }
     } catch (err) {
       setApiBanner(err instanceof Error ? err.message : 'Build failed.');
       setStatusLine('Build failed');
@@ -438,7 +432,7 @@ export default function App() {
     );
   }
 
-  if (bootError || !activeState || !compiled || !pcbLayout || !kicadArtifacts) {
+  if (bootError || !activeState || !compiled || !pcbLayout) {
     return (
       <div className="h-screen w-screen flex items-center justify-center bg-slate-50 p-6">
         <div className="max-w-md w-full bg-white border border-slate-300 p-6 space-y-3 shadow-sm">
@@ -621,18 +615,14 @@ export default function App() {
                   {rightTab === 'schematic' ? (
                     <SchematicViewer
                       projectSlug={activeState.project.slug}
-                      schContent={kicadArtifacts.schContent}
-                      nativeSvgAvailable={Boolean(capabilities?.kicadCli)}
+                      kicadStatus={activeState.kicadStatus}
                       renderVersion={activeState.buildRuns[0]?.id ?? activeState.project.updatedAt}
-                      onOpenExport={() => setExportOpen(true)}
                     />
                   ) : (
                     <LivePcbViewer
                       projectSlug={activeState.project.slug}
-                      pcbContent={kicadArtifacts.pcbContent}
-                      nativeSvgAvailable={Boolean(capabilities?.kicadCli)}
+                      kicadStatus={activeState.kicadStatus}
                       renderVersion={activeState.buildRuns[0]?.id ?? activeState.project.updatedAt}
-                      onOpenExport={() => setExportOpen(true)}
                     />
                   )}
                 </div>

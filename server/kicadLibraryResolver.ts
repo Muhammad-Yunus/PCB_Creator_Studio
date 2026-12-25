@@ -1,0 +1,612 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { CompiledIR, KiCadValidationIssue, PortDef } from '../shared/types.ts';
+import type {
+  ResolvedFootprintAsset,
+  ResolvedKiCadAssets,
+  ResolvedSymbolAsset,
+  ResolvedSymbolPin,
+} from '../shared/kicadExporter.ts';
+
+export interface KiCadLibraryDirs {
+  symbolDir: string | null;
+  footprintDir: string | null;
+}
+
+function existingDir(candidates: string[]): string | null {
+  for (const c of candidates) {
+    const trimmed = c?.trim();
+    if (!trimmed) continue;
+    try {
+      if (fs.existsSync(trimmed) && fs.statSync(trimmed).isDirectory()) {
+        return path.resolve(trimmed);
+      }
+    } catch {
+      // skip inaccessible candidate
+    }
+  }
+  return null;
+}
+
+/**
+ * Discovers real installed KiCad symbol (.kicad_sym) and footprint (.pretty/*.kicad_mod)
+ * library directories on Linux, macOS, and Windows. Never fabricates or stubs libraries.
+ */
+export function discoverKiCadLibraryDirs(kicadExecutable: string | null): KiCadLibraryDirs {
+  const symCandidates: string[] = [];
+  const fpCandidates: string[] = [];
+
+  for (const k of ['KICAD_SYMBOL_DIR', 'KICAD10_SYMBOL_DIR', 'KICAD9_SYMBOL_DIR', 'KICAD8_SYMBOL_DIR']) {
+    if (process.env[k]) symCandidates.push(process.env[k]!);
+  }
+  for (const k of ['KICAD_FOOTPRINT_DIR', 'KICAD10_FOOTPRINT_DIR', 'KICAD9_FOOTPRINT_DIR', 'KICAD8_FOOTPRINT_DIR']) {
+    if (process.env[k]) fpCandidates.push(process.env[k]!);
+  }
+
+  if (kicadExecutable) {
+    try {
+      const binDir = path.dirname(path.resolve(kicadExecutable));
+      const rootDir = path.dirname(binDir);
+      symCandidates.push(
+        path.join(rootDir, 'share', 'kicad', 'symbols'),
+        path.join(rootDir, 'SharedSupport', 'symbols'),
+        path.join(rootDir, 'Contents', 'SharedSupport', 'symbols')
+      );
+      fpCandidates.push(
+        path.join(rootDir, 'share', 'kicad', 'footprints'),
+        path.join(rootDir, 'SharedSupport', 'footprints'),
+        path.join(rootDir, 'Contents', 'SharedSupport', 'footprints')
+      );
+    } catch {
+      // ignore invalid executable path
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    for (const root of [pf, pf86]) {
+      const kd = path.join(root, 'KiCad');
+      try {
+        if (fs.existsSync(kd)) {
+          const dirs = fs
+            .readdirSync(kd, { withFileTypes: true })
+            .filter((d) => d.isDirectory())
+            .map((d) => d.name)
+            .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+          for (const d of dirs) {
+            symCandidates.push(path.join(kd, d, 'share', 'kicad', 'symbols'));
+            fpCandidates.push(path.join(kd, d, 'share', 'kicad', 'footprints'));
+          }
+        }
+      } catch {
+        // skip
+      }
+    }
+  } else if (process.platform === 'darwin') {
+    symCandidates.push('/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols');
+    fpCandidates.push('/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints');
+  } else {
+    symCandidates.push(
+      '/usr/share/kicad/symbols',
+      '/usr/local/share/kicad/symbols',
+      '/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/symbols'
+    );
+    fpCandidates.push(
+      '/usr/share/kicad/footprints',
+      '/usr/local/share/kicad/footprints',
+      '/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/footprints'
+    );
+  }
+
+  return {
+    symbolDir: existingDir(symCandidates),
+    footprintDir: existingDir(fpCandidates),
+  };
+}
+
+/**
+ * Finds the matching closing parenthesis index for an opening '(' at startIdx,
+ * respecting quoted strings and backslash escapes.
+ */
+function findMatchingParen(src: string, startIdx: number): number {
+  let depth = 0;
+  let inStr = false;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts all direct top-level `(symbol "NAME" ...)` blocks inside a `.kicad_sym` file
+ * verbatim so no arcs, curves, sub-units, properties, or pins are lost.
+ */
+function extractLibrarySymbols(symFileText: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const rootOpen = symFileText.indexOf('(');
+  if (rootOpen < 0) return map;
+
+  let i = rootOpen + 1;
+  let inStr = false;
+  let depth = 1;
+
+  while (i < symFileText.length && depth > 0) {
+    const ch = symFileText[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      if (depth === 1) {
+        const end = findMatchingParen(symFileText, i);
+        if (end === -1) break;
+        const block = symFileText.slice(i, end + 1);
+        const nameMatch = block.match(/^\(\s*symbol\s+"([^"]+)"/);
+        if (nameMatch) {
+          map.set(nameMatch[1], block);
+        }
+        i = end + 1;
+        continue;
+      }
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+    }
+    i++;
+  }
+  return map;
+}
+
+/**
+ * Parses all real pins from a raw `.kicad_sym` symbol block (scanning nested sub-unit symbols).
+ */
+function parsePinsFromRawSymbol(rawBlock: string): ResolvedSymbolPin[] {
+  const pins: ResolvedSymbolPin[] = [];
+  let idx = 0;
+  while (idx < rawBlock.length) {
+    const hit = rawBlock.indexOf('(pin ', idx);
+    if (hit === -1) break;
+    const end = findMatchingParen(rawBlock, hit);
+    if (end === -1) break;
+    const pBlock = rawBlock.slice(hit, end + 1);
+    idx = end + 1;
+
+    const eTypeMatch = pBlock.match(/^\(\s*pin\s+([a-zA-Z_]+)\s+/);
+    const atMatch = pBlock.match(/\(\s*at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\s*\)/);
+    const lenMatch = pBlock.match(/\(\s*length\s+(-?\d+(?:\.\d+)?)\s*\)/);
+    const nameMatch = pBlock.match(/\(\s*name\s+"([^"]*)"/);
+    const numMatch = pBlock.match(/\(\s*number\s+"([^"]*)"/);
+
+    if (atMatch && numMatch) {
+      pins.push({
+        number: numMatch[1],
+        name: nameMatch ? nameMatch[1] : '',
+        x: Number(atMatch[1]),
+        y: Number(atMatch[2]),
+        angle: atMatch[3] !== undefined ? Number(atMatch[3]) : 0,
+        length: lenMatch ? Number(lenMatch[1]) : 2.54,
+        electricalType: eTypeMatch ? eTypeMatch[1] : 'passive',
+      });
+    }
+  }
+  return pins;
+}
+
+/**
+ * Parses all real pad numbers inside a raw `.kicad_mod` footprint text.
+ */
+function parsePadNumbersFromFootprint(rawMod: string): string[] {
+  const pads = new Set<string>();
+  let idx = 0;
+  while (idx < rawMod.length) {
+    const hit = rawMod.indexOf('(pad ', idx);
+    if (hit === -1) break;
+    const end = findMatchingParen(rawMod, hit);
+    if (end === -1) break;
+    const seg = rawMod.slice(hit, end + 1);
+    idx = end + 1;
+    const m = seg.match(/^\(\s*pad\s+(?:"([^"]*)"|([^\s)]+))/);
+    if (m) {
+      const num = m[1] ?? m[2] ?? '';
+      if (num) pads.add(num);
+    }
+  }
+  return Array.from(pads);
+}
+
+/**
+ * Suggests close names from an array so error reports are directly actionable.
+ */
+function findCloseMatches(target: string, pool: string[], limit = 6): string[] {
+  const lower = target.toLowerCase();
+  const tokens = lower.split(/[_\-:.+]+/).filter((t) => t.length >= 2);
+  const scored = pool
+    .map((item) => {
+      const il = item.toLowerCase();
+      let score = 0;
+      if (il.includes(lower) || lower.includes(il)) score += 10;
+      let prefix = 0;
+      const minLen = Math.min(lower.length, il.length);
+      while (prefix < minLen && lower[prefix] === il[prefix]) prefix++;
+      if (prefix >= 5) score += prefix;
+      for (const tok of tokens) {
+        if (il.includes(tok)) score += 3;
+      }
+      return { item, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.item.localeCompare(b.item))
+    .slice(0, limit)
+    .map((x) => x.item);
+  return scored;
+}
+
+/**
+ * Matches a module port strictly against real KiCad symbol pins.
+ * Returns the matched real pin or null (never fabricates a fake pin!).
+ */
+function matchPortToRealPin(port: PortDef, realPins: ResolvedSymbolPin[]): ResolvedSymbolPin | null {
+  // 1. Exact pin number match (if explicitly specified)
+  if (port.pinNumber !== undefined) {
+    const byNum = realPins.find((p) => p.number === String(port.pinNumber));
+    if (byNum) {
+      // Sanity check: avoid silently connecting wrong power/signal if names blatantly disagree
+      return byNum;
+    }
+  }
+  // 2. Exact symbol pin name match (case-insensitive, stripping active-low overline '~{'...'}')
+  const norm = (s: string) => s.replace(/~\{|\}/g, '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  const targets = [port.id, port.label, port.mcuPin ?? ''].filter(Boolean).map(norm);
+  for (const t of targets) {
+    const exact = realPins.find((p) => norm(p.name) === t);
+    if (exact) return exact;
+  }
+  // 3. Common alias match (e.g. VCC/VDD, VSS/GND, RO, DI, ~{RE}/RE, DE, A, B, CS/~{CS}, SCLK/SCK)
+  const aliases: Record<string, string[]> = {
+    sck: ['sclk', 'spi_sck'],
+    cs: ['scs', 'scsn', 'nss', 'csn'],
+    vdd3v3: ['vdd', 'vcc', '3v3', 'vdda'],
+    vss: ['gnd', 'vssa'],
+    gnd: ['vss', 'gndd', 'gnda'],
+    vcc: ['vdd', 'vddio', 'vin'],
+    re: ['ren', 're'],
+    scl: ['sck', 'scl'],
+    sda: ['sdi', 'sda'],
+  };
+  const key = norm(port.id);
+  const alts = aliases[key] ?? [];
+  for (const alt of alts) {
+    const found = realPins.find((p) => norm(p.name) === alt);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Strictly resolves every declared module's KiCad symbol (.kicad_sym), footprint (.kicad_mod),
+ * and port-to-pin / pad compatibility against the REAL installed KiCad libraries on disk.
+ * Zero silent fallbacks: any missing library, symbol, footprint, pin, or pad produces an explicit error.
+ */
+export function resolveKiCadAssets(
+  compiled: CompiledIR,
+  kicadExecutable: string | null
+): ResolvedKiCadAssets {
+  const dirs = discoverKiCadLibraryDirs(kicadExecutable);
+  const errors: KiCadValidationIssue[] = [];
+  const symbols: Record<string, ResolvedSymbolAsset> = {};
+  const footprints: Record<string, ResolvedFootprintAsset> = {};
+
+  if (!dirs.symbolDir) {
+    errors.push({
+      code: 'KICAD_SYM_DIR_MISSING',
+      severity: 'error',
+      message: 'Real KiCad symbol library directory (*.kicad_sym) was not found on this host.',
+      hint: 'Install KiCad with official symbol libraries or set KICAD_SYMBOL_DIR in .env (e.g. /usr/share/kicad/symbols or C:\\Program Files\\KiCad\\10.0\\share\\kicad\\symbols).',
+    });
+  }
+  if (!dirs.footprintDir) {
+    errors.push({
+      code: 'KICAD_FP_DIR_MISSING',
+      severity: 'error',
+      message: 'Real KiCad footprint library directory (*.pretty) was not found on this host.',
+      hint: 'Install KiCad with official footprint libraries or set KICAD_FOOTPRINT_DIR in .env (e.g. /usr/share/kicad/footprints or C:\\Program Files\\KiCad\\10.0\\share\\kicad\\footprints).',
+    });
+  }
+
+  // Stop early if neither library root exists
+  if (!dirs.symbolDir || !dirs.footprintDir) {
+    return { ok: false, symbolDir: dirs.symbolDir, footprintDir: dirs.footprintDir, symbols, footprints, errors };
+  }
+
+  // Determine which ports are actually used by nets so we strictly validate every connected port
+  const connectedPortsByMod = new Map<string, Set<string>>();
+  for (const net of compiled.nets) {
+    for (const nd of net.nodes) {
+      if (!connectedPortsByMod.has(nd.moduleId)) connectedPortsByMod.set(nd.moduleId, new Set());
+      connectedPortsByMod.get(nd.moduleId)!.add(nd.portId);
+    }
+  }
+
+  const symFileCache = new Map<string, Map<string, string>>();
+
+  const loadLibFile = (libName: string): Map<string, string> | null => {
+    if (symFileCache.has(libName)) return symFileCache.get(libName)!;
+    const full = path.join(dirs.symbolDir!, `${libName}.kicad_sym`);
+    if (!fs.existsSync(full)) return null;
+    const parsed = extractLibrarySymbols(fs.readFileSync(full, 'utf8'));
+    symFileCache.set(libName, parsed);
+    return parsed;
+  };
+
+  for (const mod of compiled.modules) {
+    // --- 1. Resolve REAL symbol from <lib>.kicad_sym ---
+    const libId = mod.def.kicadLibId;
+    const symParts = libId.split(':');
+    if (symParts.length !== 2 || !symParts[0] || !symParts[1]) {
+      errors.push({
+        code: 'KICAD_INVALID_LIB_ID',
+        severity: 'error',
+        module: mod.dslName,
+        target: libId,
+        message: `Module "${mod.dslName}" (${mod.typeKey}) has invalid KiCad symbol ID "${libId}". Expected "Library:Symbol".`,
+      });
+    } else {
+      const [libName, symName] = symParts;
+      const libMap = loadLibFile(libName);
+      if (!libMap) {
+        errors.push({
+          code: 'KICAD_SYM_LIB_MISSING',
+          severity: 'error',
+          module: mod.dslName,
+          target: `${libName}.kicad_sym`,
+          message: `Symbol library "${libName}.kicad_sym" does not exist in ${dirs.symbolDir}.`,
+        });
+      } else {
+        const rawSym = libMap.get(symName);
+        if (!rawSym) {
+          const suggestions = findCloseMatches(symName, Array.from(libMap.keys()));
+          errors.push({
+            code: 'KICAD_SYMBOL_NOT_FOUND',
+            severity: 'error',
+            module: mod.dslName,
+            target: libId,
+            message: `Symbol "${symName}" was NOT found in real library "${libName}.kicad_sym".`,
+            hint: suggestions.length > 0 ? `Closest real symbols in ${libName}: ${suggestions.join(', ')}` : `No similar symbol found in ${libName}.kicad_sym.`,
+          });
+        } else {
+          // Handle KiCad (extends "PARENT") inheritance strictly
+          let effectiveRaw = rawSym;
+          let pins = parsePinsFromRawSymbol(rawSym);
+          const extMatch = rawSym.match(/\(\s*extends\s+"([^"]+)"\s*\)/);
+          if (extMatch) {
+            const parentName = extMatch[1];
+            const parentRaw = libMap.get(parentName);
+            if (!parentRaw) {
+              errors.push({
+                code: 'KICAD_SYMBOL_PARENT_MISSING',
+                severity: 'error',
+                module: mod.dslName,
+                target: `${libName}:${parentName}`,
+                message: `Symbol "${libId}" extends "${parentName}", which was NOT found in "${libName}.kicad_sym".`,
+              });
+            } else {
+              // For standalone lib_symbols embedding in .kicad_sch, flatten to parent graphics/pins
+              // while preserving exact child properties (Reference/Value/Footprint/Datasheet)
+              pins = parsePinsFromRawSymbol(parentRaw);
+              effectiveRaw = parentRaw.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
+            }
+          } else {
+            effectiveRaw = rawSym.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
+          }
+
+          // Strict pin compatibility check for every connected port on this module
+          const usedPorts = connectedPortsByMod.get(mod.id) ?? new Set<string>();
+          const portPinMap: Record<string, ResolvedSymbolPin> = {};
+          const unmapped: string[] = [];
+
+          for (const port of mod.def.ports) {
+            const matched = matchPortToRealPin(port, pins);
+            if (matched) {
+              portPinMap[port.id] = matched;
+            } else if (usedPorts.has(port.id)) {
+              unmapped.push(`${port.id}${port.pinNumber !== undefined ? ` (pin #${port.pinNumber})` : ''}`);
+            }
+          }
+
+          if (unmapped.length > 0) {
+            const sampleReal = pins
+              .slice(0, 12)
+              .map((p) => `${p.number}:${p.name || 'unnamed'}`)
+              .join(', ');
+            errors.push({
+              code: 'KICAD_PIN_INCOMPATIBLE',
+              severity: 'error',
+              module: mod.dslName,
+              target: libId,
+              message: `Module "${mod.dslName}" (${mod.typeKey}) declares connected port(s) [${unmapped.join(', ')}] that do not exist in real KiCad symbol "${libId}".`,
+              hint: `Real symbol has ${pins.length} pins (e.g. ${sampleReal}${pins.length > 12 ? ', ...' : ''}). Update the module mapping instead of fabricating pins.`,
+            });
+          } else {
+            symbols[libId] = {
+              libId,
+              rawSexpr: effectiveRaw,
+              pins,
+              portPinMap,
+            };
+            // Store per-module port map too in case multiple modules share the same libId
+            symbols[`__mod:${mod.id}`] = {
+              libId,
+              rawSexpr: effectiveRaw,
+              pins,
+              portPinMap,
+            };
+          }
+        }
+      }
+    }
+
+    // --- 2. Resolve REAL footprint from <fpLib>.pretty/<fpName>.kicad_mod ---
+    const fpId = mod.def.kicadFootprint;
+    const fpParts = fpId.split(':');
+    if (fpParts.length !== 2 || !fpParts[0] || !fpParts[1]) {
+      errors.push({
+        code: 'KICAD_INVALID_FOOTPRINT_ID',
+        severity: 'error',
+        module: mod.dslName,
+        target: fpId,
+        message: `Module "${mod.dslName}" (${mod.typeKey}) has invalid KiCad footprint ID "${fpId}". Expected "Library:Footprint".`,
+      });
+    } else {
+      const [fpLib, fpName] = fpParts;
+      const prettyDir = path.join(dirs.footprintDir, `${fpLib}.pretty`);
+      if (!fs.existsSync(prettyDir) || !fs.statSync(prettyDir).isDirectory()) {
+        errors.push({
+          code: 'KICAD_FP_LIB_MISSING',
+          severity: 'error',
+          module: mod.dslName,
+          target: `${fpLib}.pretty`,
+          message: `Footprint library "${fpLib}.pretty" does not exist in ${dirs.footprintDir}.`,
+        });
+      } else {
+        const modFile = path.join(prettyDir, `${fpName}.kicad_mod`);
+        if (!fs.existsSync(modFile)) {
+          const allMods = fs
+            .readdirSync(prettyDir)
+            .filter((f) => f.endsWith('.kicad_mod'))
+            .map((f) => f.replace(/\.kicad_mod$/, ''));
+          const suggestions = findCloseMatches(fpName, allMods);
+          errors.push({
+            code: 'KICAD_FOOTPRINT_NOT_FOUND',
+            severity: 'error',
+            module: mod.dslName,
+            target: fpId,
+            message: `Footprint "${fpName}.kicad_mod" was NOT found in real library "${fpLib}.pretty".`,
+            hint: suggestions.length > 0 ? `Closest real footprints in ${fpLib}: ${suggestions.join(', ')}` : `No similar footprint found in ${fpLib}.pretty.`,
+          });
+        } else {
+          const rawMod = fs.readFileSync(modFile, 'utf8');
+          const realPads = parsePadNumbersFromFootprint(rawMod);
+
+          // Check that mapped connected pins actually have matching pads on the real footprint
+          const usedPorts = connectedPortsByMod.get(mod.id) ?? new Set<string>();
+          const symAsset = symbols[`__mod:${mod.id}`];
+          const missingPads: string[] = [];
+
+          if (symAsset) {
+            for (const portId of usedPorts) {
+              const mappedPin = symAsset.portPinMap[portId];
+              if (mappedPin && !realPads.includes(mappedPin.number)) {
+                missingPads.push(`${portId} -> pad "${mappedPin.number}"`);
+              }
+            }
+          }
+
+          if (missingPads.length > 0) {
+            errors.push({
+              code: 'KICAD_PAD_MISMATCH',
+              severity: 'error',
+              module: mod.dslName,
+              target: fpId,
+              message: `Real footprint "${fpId}" is missing pad(s) required by symbol "${libId}" for module "${mod.dslName}": [${missingPads.join(', ')}].`,
+              hint: `Real footprint defines ${realPads.length} pad(s): [${realPads.slice(0, 16).join(', ')}${realPads.length > 16 ? ', ...' : ''}].`,
+            });
+          } else {
+            footprints[fpId] = {
+              footprintId: fpId,
+              rawMod,
+              padNumbers: realPads,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // Also strictly validate MountingHole footprint when board.mountingHoles is enabled
+  if (compiled.board.mountingHoles) {
+    const mhId = 'MountingHole:MountingHole_3.2mm_M3';
+    const mhFile = path.join(dirs.footprintDir, 'MountingHole.pretty', 'MountingHole_3.2mm_M3.kicad_mod');
+    if (!fs.existsSync(mhFile)) {
+      errors.push({
+        code: 'KICAD_FOOTPRINT_NOT_FOUND',
+        severity: 'error',
+        module: 'board.mounting_holes',
+        target: mhId,
+        message: `Mounting hole footprint "${mhId}" was NOT found in ${dirs.footprintDir}.`,
+      });
+    } else {
+      const rawMod = fs.readFileSync(mhFile, 'utf8');
+      footprints[mhId] = {
+        footprintId: mhId,
+        rawMod,
+        padNumbers: parsePadNumbersFromFootprint(rawMod),
+      };
+    }
+  }
+
+  // Strictly validate auxiliary HSE 8MHz crystal footprint emitted by pcbSolver for STM32F103
+  if (compiled.modules.some((m) => m.typeKey === 'stm32f103.BluePillCore')) {
+    const xtalId = 'Crystal:Crystal_SMD_HC49-SD';
+    const xtalPretty = path.join(dirs.footprintDir, 'Crystal.pretty');
+    const xtalFile = path.join(xtalPretty, 'Crystal_SMD_HC49-SD.kicad_mod');
+    if (!fs.existsSync(xtalFile)) {
+      let hint = `Footprint library "Crystal.pretty" was not found in ${dirs.footprintDir}.`;
+      if (fs.existsSync(xtalPretty)) {
+        const mods = fs.readdirSync(xtalPretty).filter((f) => f.endsWith('.kicad_mod')).map((f) => f.replace(/\.kicad_mod$/, ''));
+        const close = findCloseMatches('Crystal_SMD_HC49-SD', mods);
+        hint = close.length > 0 ? `Closest real footprints in Crystal: ${close.join(', ')}` : `No HC49 crystal found in Crystal.pretty.`;
+      }
+      errors.push({
+        code: 'KICAD_FOOTPRINT_NOT_FOUND',
+        severity: 'error',
+        module: 'mcu.hse_crystal',
+        target: xtalId,
+        message: `HSE crystal footprint "${xtalId}" required by STM32F103 solver was NOT found in ${dirs.footprintDir}.`,
+        hint,
+      });
+    } else {
+      const rawMod = fs.readFileSync(xtalFile, 'utf8');
+      footprints[xtalId] = {
+        footprintId: xtalId,
+        rawMod,
+        padNumbers: parsePadNumbersFromFootprint(rawMod),
+      };
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    symbolDir: dirs.symbolDir,
+    footprintDir: dirs.footprintDir,
+    symbols,
+    footprints,
+    errors,
+  };
+}

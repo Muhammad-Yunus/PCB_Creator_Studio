@@ -23,6 +23,7 @@ import {
   toggleProjectPinLock,
 } from './server/projectStore.ts';
 import { detectKiCadCli } from './server/kicadCliRunner.ts';
+import { discoverKiCadLibraryDirs } from './server/kicadLibraryResolver.ts';
 
 function commandExists(cmd: string): boolean {
   try {
@@ -34,12 +35,15 @@ function commandExists(cmd: string): boolean {
 }
 
 const kicadStatus = detectKiCadCli();
+const kicadLibDirs = discoverKiCadLibraryDirs(kicadStatus.executable);
 const capabilities: BackendCapabilities = {
   sqlite: true,
   python3: commandExists('python3'),
   kicadCli: kicadStatus.available,
   kicadVersion: kicadStatus.version,
   kicadReason: kicadStatus.reason,
+  kicadSymbolDir: kicadLibDirs.symbolDir,
+  kicadFootprintDir: kicadLibDirs.footprintDir,
   atopile: commandExists('atopile'),
   compiler: 'builtin-ir-v1',
   projectsRoot: 'projects/',

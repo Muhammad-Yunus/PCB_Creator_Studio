@@ -1,4 +1,36 @@
-import type { CompiledIR, ModuleLibraryDef, PcbLayout, PlacedFootprint } from './types.ts';
+import type { CompiledIR, KiCadValidationIssue, PcbLayout } from './types.ts';
+
+export interface ResolvedSymbolPin {
+  number: string;
+  name: string;
+  x: number;
+  y: number;
+  angle: number;
+  length: number;
+  electricalType: string;
+}
+
+export interface ResolvedSymbolAsset {
+  libId: string;
+  rawSexpr: string;
+  pins: ResolvedSymbolPin[];
+  portPinMap: Record<string, ResolvedSymbolPin>;
+}
+
+export interface ResolvedFootprintAsset {
+  footprintId: string;
+  rawMod: string;
+  padNumbers: string[];
+}
+
+export interface ResolvedKiCadAssets {
+  ok: boolean;
+  symbolDir: string | null;
+  footprintDir: string | null;
+  symbols: Record<string, ResolvedSymbolAsset>;
+  footprints: Record<string, ResolvedFootprintAsset>;
+  errors: KiCadValidationIssue[];
+}
 
 export interface GeneratedArtifacts {
   schContent: string;
@@ -10,192 +42,136 @@ export interface GeneratedArtifacts {
 }
 
 function fmt(n: number): string {
-  return Number(n.toFixed(2)).toString();
+  return Number(n.toFixed(4)).toString();
 }
 
-function pinEndOffset(angle: number, length: number): { dx: number; dy: number } {
-  // KiCad pin angle points inward from connection tip toward body:
-  // 0 = tip on left pointing right; 180 = tip on right pointing left;
-  // 90 = tip on bottom pointing up; 270 = tip on top pointing down.
-  const rad = (angle * Math.PI) / 180;
-  return { dx: Math.cos(rad) * length, dy: Math.sin(rad) * length };
-}
-
-function buildSchematicSymbolGraphics(def: ModuleLibraryDef, halfW: number, halfH: number): string[] {
-  const lines: string[] = [
-    `      (rectangle (start ${fmt(-halfW)} ${fmt(-halfH)}) (end ${fmt(halfW)} ${fmt(halfH)}) (stroke (width 0.254) (type default)) (fill (type background)))`,
-  ];
-
-  // Authentic internal KiCad-style schematic sub-graphics per module type
-  if (def.typeKey === 'stm32f103.BluePillCore') {
-    // Internal LQFP-48 core die + 8MHz crystal symbol
-    lines.push(
-      `      (rectangle (start -5 -4) (end 5 4) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (circle (center -3.5 -2.5) (radius 0.55) (stroke (width 0.15) (type default)) (fill (type outline)))`,
-      // Crystal bar indicator near bottom-left
-      `      (polyline (pts (xy -11 7) (xy -9 7)) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -9 5) (xy -9 9)) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (rectangle (start -8.2 5.4) (end -6.8 8.6) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -6 5) (xy -6 9)) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -6 7) (xy -4 7)) (stroke (width 0.18) (type default)) (fill (type none)))`
-    );
-  } else if (def.typeKey === 'w5500.EthernetModule') {
-    // Magnetics transformer coils + isolation barrier + RJ45 outline
-    lines.push(
-      `      (polyline (pts (xy -6 -7) (xy -3.5 -5.5) (xy -6 -4) (xy -3.5 -2.5) (xy -6 -1)) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -2.2 -8) (xy -2.2 4)) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -1 -8) (xy -1 4)) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 2.5 -7) (xy 0 -5.5) (xy 2.5 -4) (xy 0 -2.5) (xy 2.5 -1)) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (rectangle (start 4 -7) (end 12 3) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 6 -5) (xy 10 -5) (xy 10 0) (xy 8.8 0) (xy 8.8 1.5) (xy 7.2 1.5) (xy 7.2 0) (xy 6 0) (xy 6 -5)) (stroke (width 0.16) (type default)) (fill (type none)))`
-    );
-  } else if (def.typeKey === 'max485.Transceiver') {
-    // Differential RS-485 driver/receiver triangles + TVS diode symbol
-    lines.push(
-      `      (polyline (pts (xy -7 -5) (xy 2 -1) (xy -7 3) (xy -7 -5)) (stroke (width 0.22) (type default)) (fill (type none)))`,
-      `      (circle (center 2.7 -1) (radius 0.7) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 4 3) (xy -4 7) (xy 4 11) (xy 4 3)) (stroke (width 0.22) (type default)) (fill (type none)))`,
-      `      (circle (center -4.7 7) (radius 0.7) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 6 -6) (xy 9 -6) (xy 7.5 -3) (xy 6 -6)) (stroke (width 0.15) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 6 -3) (xy 9 -3)) (stroke (width 0.15) (type default)) (fill (type none)))`
-    );
-  } else if (def.typeKey === 'relay_4ch.QuadRelayModule') {
-    // Optocoupler LED + isolation barrier + relay coil + SPDT switch contacts
-    lines.push(
-      `      (polyline (pts (xy -9 -6) (xy -6 -6) (xy -7.5 -3) (xy -9 -6)) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -9 -3) (xy -6 -3)) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -1 -12) (xy -1 12)) (stroke (width 0.14) (type dash)) (fill (type none)))`,
-      `      (rectangle (start 1.5 -8) (end 5.5 0) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 1.5 -8) (xy 5.5 0)) (stroke (width 0.14) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 7 -6) (xy 11 -6) (xy 9 -1)) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (circle (center 7 -6) (radius 0.6) (stroke (width 0.15) (type default)) (fill (type none)))`,
-      `      (circle (center 11 -6) (radius 0.6) (stroke (width 0.15) (type default)) (fill (type none)))`
-    );
-  } else if (def.typeKey === 'PowerSupply_24V_3V3') {
-    // Buck inductor coil + output filter cap + LDO block
-    lines.push(
-      `      (circle (center -8 0) (radius 2.2) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -4 0) (xy -2.5 -2) (xy -1 0) (xy 0.5 -2) (xy 2 0)) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (rectangle (start 4 -3.5) (end 10 3.5) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy 0 4.5) (xy 0 7.5)) (stroke (width 0.18) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -2.2 7.5) (xy 2.2 7.5)) (stroke (width 0.22) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -2.2 8.8) (xy 2.2 8.8)) (stroke (width 0.22) (type default)) (fill (type none)))`
-    );
-  } else if (def.typeKey === 'bme280.EnvSensor') {
-    lines.push(
-      `      (circle (center 0 0) (radius 4) (stroke (width 0.2) (type default)) (fill (type none)))`,
-      `      (polyline (pts (xy -2 0) (xy 2 0) (xy 0 -3) (xy -2 0)) (stroke (width 0.16) (type default)) (fill (type none)))`
-    );
-  } else if (def.typeKey === 'tja1050.CanTransceiver') {
-    lines.push(
-      `      (polyline (pts (xy -6 -4) (xy 4 0) (xy -6 4) (xy -6 -4)) (stroke (width 0.22) (type default)) (fill (type none)))`
-    );
-  }
-
-  return lines;
-}
-
-function buildFootprintGraphics(fp: PlacedFootprint): string[] {
-  const hw = fp.wMm / 2;
-  const hh = fp.hMm / 2;
-  const out: string[] = [
-    // F.CrtYd courtyard
-    `    (fp_rect (start ${fmt(-hw - 0.5)} ${fmt(-hh - 0.5)}) (end ${fmt(hw + 0.5)} ${fmt(hh + 0.5)}) (stroke (width 0.05) (type dash)) (fill none) (layer "F.CrtYd"))`,
-  ];
-
-  if (fp.typeKey === 'stm32f103.BluePillCore') {
-    // Authentic LQFP-48 7x7mm body + pin-1 bevel/dot + 12 leads per side
-    const body = 3.5;
-    out.push(
-      `    (fp_rect (start ${fmt(-body)} ${fmt(-body)}) (end ${fmt(body)} ${fmt(body)}) (stroke (width 0.18) (type solid)) (fill solid) (layer "F.Fab"))`,
-      `    (fp_rect (start ${fmt(-body - 0.15)} ${fmt(-body - 0.15)}) (end ${fmt(body + 0.15)} ${fmt(body + 0.15)}) (stroke (width 0.12) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_circle (center -2.4 -2.4) (end -2.0 -2.4) (stroke (width 0.15) (type solid)) (fill solid) (layer "F.SilkS"))`
-    );
-    for (let i = 0; i < 12; i++) {
-      const p = -2.75 + i * 0.5;
-      // Top, bottom, left, right leads (48 leads total!)
-      out.push(
-        `    (fp_line (start ${fmt(p)} ${fmt(-body)}) (end ${fmt(p)} ${fmt(-body - 1.1)}) (stroke (width 0.22) (type solid)) (layer "F.Fab"))`,
-        `    (fp_line (start ${fmt(p)} ${fmt(body)}) (end ${fmt(p)} ${fmt(body + 1.1)}) (stroke (width 0.22) (type solid)) (layer "F.Fab"))`,
-        `    (fp_line (start ${fmt(-body)} ${fmt(p)}) (end ${fmt(-body - 1.1)} ${fmt(p)}) (stroke (width 0.22) (type solid)) (layer "F.Fab"))`,
-        `    (fp_line (start ${fmt(body)} ${fmt(p)}) (end ${fmt(body + 1.1)} ${fmt(p)}) (stroke (width 0.22) (type solid)) (layer "F.Fab"))`
-      );
+function findMatchingParen(src: string, startIdx: number): number {
+  let depth = 0;
+  let inStr = false;
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      continue;
     }
-  } else if (fp.typeKey === 'w5500.EthernetModule') {
-    // HR911105A RJ45 MagJack shield + cavity + link/act LEDs + silkscreen
-    out.push(
-      `    (fp_rect (start ${fmt(-hw)} ${fmt(-hh)}) (end ${fmt(hw)} ${fmt(hh)}) (stroke (width 0.18) (type solid)) (fill solid) (layer "F.Fab"))`,
-      `    (fp_rect (start ${fmt(-hw + 1.4)} ${fmt(-hh + 1.2)}) (end ${fmt(hw - 1.4)} ${fmt(hh - 4.4)}) (stroke (width 0.15) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_rect (start ${fmt(-hw + 1.6)} ${fmt(hh - 3.2)}) (end ${fmt(-hw + 4.8)} ${fmt(hh - 1.3)}) (stroke (width 0.12) (type solid)) (fill solid) (layer "Eco1.User"))`,
-      `    (fp_rect (start ${fmt(hw - 4.8)} ${fmt(hh - 3.2)}) (end ${fmt(hw - 1.6)} ${fmt(hh - 1.3)}) (stroke (width 0.12) (type solid)) (fill solid) (layer "Eco2.User"))`
-    );
-  } else if (fp.typeKey === 'relay_4ch.QuadRelayModule') {
-    // 4x SANYOU SRD-05VDC relays + blue screw terminals + PC817 optocouplers
-    const slotH = (fp.hMm - 3) / 4;
-    for (let k = 0; k < 4; k++) {
-      const yTop = -hh + k * (slotH + 1);
-      const yBot = yTop + slotH;
-      const yMid = (yTop + yBot) / 2;
-      out.push(
-        // Terminal block on outer edge
-        `    (fp_rect (start ${fmt(-hw)} ${fmt(yTop)}) (end ${fmt(-hw + 5.2)} ${fmt(yBot)}) (stroke (width 0.15) (type solid)) (fill solid) (layer "Eco1.User"))`,
-        `    (fp_circle (center ${fmt(-hw + 2.6)} ${fmt(yMid - 2.3)}) (end ${fmt(-hw + 4.1)} ${fmt(yMid - 2.3)}) (stroke (width 0.14) (type solid)) (fill none) (layer "F.SilkS"))`,
-        `    (fp_circle (center ${fmt(-hw + 2.6)} ${fmt(yMid + 2.3)}) (end ${fmt(-hw + 4.1)} ${fmt(yMid + 2.3)}) (stroke (width 0.14) (type solid)) (fill none) (layer "F.SilkS"))`,
-        // Relay body
-        `    (fp_rect (start ${fmt(-hw + 5.8)} ${fmt(yTop)}) (end ${fmt(hw - 4.2)} ${fmt(yBot)}) (stroke (width 0.18) (type solid)) (fill solid) (layer "F.Fab"))`,
-        `    (fp_rect (start ${fmt(-hw + 5.8)} ${fmt(yTop)}) (end ${fmt(hw - 4.2)} ${fmt(yBot)}) (stroke (width 0.14) (type solid)) (fill none) (layer "F.SilkS"))`,
-        // PC817 optocoupler near logic edge
-        `    (fp_rect (start ${fmt(hw - 3.6)} ${fmt(yMid - 2.4)}) (end ${fmt(hw - 0.6)} ${fmt(yMid + 2.4)}) (stroke (width 0.14) (type solid)) (fill solid) (layer "F.SilkS"))`
-      );
+    if (ch === '"') inStr = true;
+    else if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
     }
-  } else if (fp.typeKey === 'max485.Transceiver') {
-    // SOIC-8 IC + 3-pin 5.08mm green Phoenix screw terminal
-    out.push(
-      `    (fp_rect (start -2.8 -4.0) (end 1.8 -0.8) (stroke (width 0.15) (type solid)) (fill solid) (layer "F.Fab"))`,
-      `    (fp_rect (start ${fmt(-hw)} 0.0) (end ${fmt(hw)} ${fmt(hh)}) (stroke (width 0.18) (type solid)) (fill solid) (layer "Eco1.User"))`,
-      `    (fp_circle (center -5.08 1.8) (end -3.5 1.8) (stroke (width 0.14) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_circle (center 0 1.8) (end 1.58 1.8) (stroke (width 0.14) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_circle (center 5.08 1.8) (end 6.66 1.8) (stroke (width 0.14) (type solid)) (fill none) (layer "F.SilkS"))`
-    );
-  } else if (fp.typeKey === 'PowerSupply_24V_3V3') {
-    // 24V screw terminal + buck inductor + AMS1117 SOT-223
-    out.push(
-      `    (fp_rect (start ${fmt(-hw)} ${fmt(-hh)}) (end ${fmt(hw)} ${fmt(hh)}) (stroke (width 0.16) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_rect (start -1.0 -5.2) (end ${fmt(hw - 0.5)} ${fmt(hh - 0.8)}) (stroke (width 0.15) (type solid)) (fill solid) (layer "Eco1.User"))`,
-      `    (fp_circle (center 2.0 -1.8) (end 3.4 -1.8) (stroke (width 0.12) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_circle (center 2.0 2.6) (end 3.4 2.6) (stroke (width 0.12) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_rect (start -4.5 -5.8) (end -1.5 -1.4) (stroke (width 0.15) (type solid)) (fill solid) (layer "F.Fab"))`
-    );
-  } else if (fp.typeKey === 'crystal.HSE_8MHz') {
-    // HC49-SD metal crystal can
-    out.push(
-      `    (fp_rect (start ${fmt(-hw)} ${fmt(-hh)}) (end ${fmt(hw)} ${fmt(hh)}) (stroke (width 0.16) (type solid)) (fill solid) (layer "F.Fab"))`,
-      `    (fp_rect (start ${fmt(-hw + 0.5)} ${fmt(-hh + 0.4)}) (end ${fmt(hw - 0.5)} ${fmt(hh - 0.4)}) (stroke (width 0.12) (type solid)) (fill none) (layer "F.SilkS"))`
-    );
-  } else {
-    // Standard IC / Header / Sensor package
-    out.push(
-      `    (fp_rect (start ${fmt(-hw)} ${fmt(-hh)}) (end ${fmt(hw)} ${fmt(hh)}) (stroke (width 0.16) (type solid)) (fill solid) (layer "F.Fab"))`,
-      `    (fp_rect (start ${fmt(-hw)} ${fmt(-hh)}) (end ${fmt(hw)} ${fmt(hh)}) (stroke (width 0.12) (type solid)) (fill none) (layer "F.SilkS"))`,
-      `    (fp_circle (center ${fmt(-hw + 1.0)} ${fmt(-hh + 1.0)}) (end ${fmt(-hw + 1.35)} ${fmt(-hh + 1.0)}) (stroke (width 0.12) (type solid)) (fill solid) (layer "F.SilkS"))`
-    );
   }
-
-  return out;
+  return -1;
 }
 
 /**
- * Generates authentic, KiCad 10-compatible S-expression files directly from CompiledIR + PcbLayout.
- * Uses confirmed modern S-expression schema headers (20250114 / 20241229) with generator_version "10.0"
- * so both KiCad 10 `kicad-cli` and the browser parser (`shared/kicadSexpr.ts`) load them without future-format errors.
+ * Rewrites a REAL verbatim `.kicad_mod` footprint text to place it on the board
+ * at (cx, cy), set its Reference & Value properties, and bind real net IDs onto
+ * real pads — WITHOUT altering or faking a single pad, drill, line, arc, or courtyard.
  */
-export function generateKiCadArtifacts(compiled: CompiledIR, layout: PcbLayout): GeneratedArtifacts {
+function instantiateRealFootprint(
+  rawMod: string,
+  footprintId: string,
+  cx: number,
+  cy: number,
+  refDes: string,
+  value: string,
+  padNetMap: Record<string, { id: number; name: string }>
+): string {
+  let text = rawMod.trim();
+  // Rewrite top-level header (footprint "name" ... or module "name" ...)
+  text = text.replace(/^\(\s*(?:footprint|module)\s+(?:"[^"]*"|[^\s)]+)/, `(footprint "${footprintId}"`);
+
+  // Strip top-level (version ...) / (generator ...) / (generator_version ...) if embedded inside standalone .kicad_mod
+  text = text
+    .replace(/\(\s*version\s+[^\s)]+\s*\)/g, '')
+    .replace(/\(\s*generator\s+"[^"]*"\s*\)/g, '')
+    .replace(/\(\s*generator_version\s+"[^"]*"\s*\)/g, '');
+
+  // Update Reference & Value (KiCad 6-10 property syntax + legacy fp_text syntax)
+  text = text.replace(
+    /(\(\s*property\s+"Reference"\s+)"[^"]*"/,
+    `$1"${refDes}"`
+  );
+  text = text.replace(
+    /(\(\s*property\s+"Value"\s+)"[^"]*"/,
+    `$1"${value}"`
+  );
+  text = text.replace(
+    /(\(\s*fp_text\s+reference\s+)(?:"[^"]*"|[^\s)]+)/,
+    `$1"${refDes}"`
+  );
+  text = text.replace(
+    /(\(\s*fp_text\s+value\s+)(?:"[^"]*"|[^\s)]+)/,
+    `$1"${value}"`
+  );
+
+  // Inject placement (at cx cy) immediately after the top-level (footprint "...") header
+  const headerMatch = text.match(/^\(\s*footprint\s+"[^"]+"/);
+  if (headerMatch) {
+    const insertPos = headerMatch[0].length;
+    text = `${text.slice(0, insertPos)} (layer "F.Cu") (at ${fmt(cx)} ${fmt(cy)})${text.slice(insertPos)}`;
+    // Avoid duplicating an original top-level (layer "...") token if present right after
+    text = text.replace(/\(layer\s+"F\.Cu"\)\s+\(at\s+[^\)]+\)\s+\(layer\s+"[^"]+"\)/, `(layer "F.Cu") (at ${fmt(cx)} ${fmt(cy)})`);
+  }
+
+  // Bind real net clauses directly into matching real (pad "N" ...) definitions
+  let cursor = 0;
+  let result = '';
+  while (cursor < text.length) {
+    const hit = text.indexOf('(pad ', cursor);
+    if (hit === -1) {
+      result += text.slice(cursor);
+      break;
+    }
+    const end = findMatchingParen(text, hit);
+    if (end === -1) {
+      result += text.slice(cursor);
+      break;
+    }
+    result += text.slice(cursor, hit);
+    let padBlock = text.slice(hit, end + 1);
+    const pm = padBlock.match(/^\(\s*pad\s+(?:"([^"]*)"|([^\s)]+))/);
+    const padNum = pm ? pm[1] ?? pm[2] ?? '' : '';
+    const net = padNetMap[padNum];
+    if (net && net.id > 0 && !/\(\s*net\s+\d+/.test(padBlock)) {
+      padBlock = `${padBlock.slice(0, -1)} (net ${net.id} "${net.name}"))`;
+    }
+    result += padBlock;
+    cursor = end + 1;
+  }
+
+  return result;
+}
+
+/**
+ * Generates real KiCad `.kicad_sch` / `.kicad_pcb` files STRICTLY from real resolved
+ * `.kicad_sym` symbols and `.kicad_mod` footprints read off disk.
+ * Throws immediately if `resolved.ok` is false — zero silent fallbacks or fake graphics.
+ */
+export function generateStrictKiCadArtifacts(
+  compiled: CompiledIR,
+  layout: PcbLayout,
+  resolved: ResolvedKiCadAssets,
+  kicadMajorVersion: number | null = 10
+): GeneratedArtifacts {
+  if (!resolved.ok || resolved.errors.length > 0) {
+    throw new Error(
+      `Cannot generate KiCad files: strict library validation failed with ${resolved.errors.length} error(s).`
+    );
+  }
+
   const { board, nets, strippedHeaders, modules } = compiled;
   const slug = board.projectSlug || 'industrial_controller';
   const W = layout.boardWidthMm;
   const H = layout.boardHeightMm;
+  const genVer = kicadMajorVersion === 9 ? '9.0' : '10.0';
 
-  // --- KiCad 10 Schematic (.kicad_sch) with real lib_symbols graphics, pins, wires, junctions, labels ---
+  // --- 1. Real KiCad Schematic (.kicad_sch) using VERBATIM .kicad_sym blocks ---
   const libSymbolEntries: string[] = [];
   const emittedLibIds = new Set<string>();
   const placedSymbols: string[] = [];
@@ -204,110 +180,82 @@ export function generateKiCadArtifacts(compiled: CompiledIR, layout: PcbLayout):
   const schLabels: string[] = [];
 
   const cols = 3;
-  const colW = 86;
-  const rowH = 74;
-  const pinLen = 5.08;
-  const pinPitch = 5.08;
+  const colW = 92;
+  const rowH = 82;
 
   modules.forEach((m, idx) => {
-    const leftPorts = m.def.ports.filter((p) => p.side === 'left');
-    const rightPorts = m.def.ports.filter((p) => p.side === 'right');
-    const maxRows = Math.max(leftPorts.length, rightPorts.length, 3);
-    const halfW = 15.24;
-    const halfH = Math.max(12.7, ((maxRows - 1) * pinPitch) / 2 + 6.35);
+    const symAsset = resolved.symbols[`__mod:${m.id}`] ?? resolved.symbols[m.def.kicadLibId];
+    if (!symAsset) {
+      throw new Error(`Strict invariant violated: missing resolved symbol for module "${m.dslName}" (${m.def.kicadLibId}).`);
+    }
 
     if (!emittedLibIds.has(m.def.kicadLibId)) {
       emittedLibIds.add(m.def.kicadLibId);
-      const gfx = buildSchematicSymbolGraphics(m.def, halfW, halfH);
-      const pinDefs: string[] = [];
-      leftPorts.forEach((p, pi) => {
-        const py = -((leftPorts.length - 1) * pinPitch) / 2 + pi * pinPitch;
-        const eType = p.direction === 'pwr' ? 'power_in' : p.direction === 'out' ? 'output' : p.direction === 'bi' ? 'bidirectional' : 'input';
-        const pnum = p.pinNumber ?? pi + 1;
-        pinDefs.push(
-          `      (pin ${eType} line (at ${fmt(-halfW - pinLen)} ${fmt(py)} 0) (length ${fmt(pinLen)}) (name "${p.id}" (effects (font (size 1.15 1.15)))) (number "${pnum}" (effects (font (size 1.0 1.0)))))`
-        );
-      });
-      rightPorts.forEach((p, pi) => {
-        const py = -((rightPorts.length - 1) * pinPitch) / 2 + pi * pinPitch;
-        const eType = p.direction === 'pwr' ? 'power_out' : p.direction === 'out' ? 'output' : p.direction === 'bi' ? 'bidirectional' : 'input';
-        const pnum = p.pinNumber ?? leftPorts.length + pi + 1;
-        pinDefs.push(
-          `      (pin ${eType} line (at ${fmt(halfW + pinLen)} ${fmt(py)} 180) (length ${fmt(pinLen)}) (name "${p.id}" (effects (font (size 1.15 1.15)))) (number "${pnum}" (effects (font (size 1.0 1.0)))))`
-        );
-      });
-
-      libSymbolEntries.push(`    (symbol "${m.def.kicadLibId}"
-      (property "Reference" "${m.dslName.toUpperCase()}" (at 0 ${fmt(-halfH - 2.5)} 0))
-      (property "Value" "${m.def.kicadValue}" (at 0 ${fmt(halfH + 2.5)} 0))
-      (property "Footprint" "${m.def.kicadFootprint}" (at 0 ${fmt(halfH + 5)} 0))
-${gfx.join('\n')}
-${pinDefs.join('\n')}
-    )`);
+      libSymbolEntries.push(symAsset.rawSexpr);
     }
 
     const col = idx % cols;
     const row = Math.floor(idx / cols);
-    const sx = 48 + col * colW;
-    const sy = 44 + row * rowH;
+    // Align placement cleanly on KiCad 1.27mm / 50mil grid
+    const sx = Math.round((50.8 + col * colW) / 1.27) * 1.27;
+    const sy = Math.round((50.8 + row * rowH) / 1.27) * 1.27;
     const fpRef = layout.footprints.find((f) => f.id === m.id)?.refDes ?? m.dslName.toUpperCase();
 
     placedSymbols.push(`  (symbol (lib_id "${m.def.kicadLibId}") (at ${fmt(sx)} ${fmt(sy)} 0) (unit 1)
-    (property "Reference" "${fpRef}" (at ${fmt(sx)} ${fmt(sy - halfH - 2.5)} 0))
-    (property "Value" "${m.def.kicadValue}" (at ${fmt(sx)} ${fmt(sy + halfH + 2.8)} 0))
-    (property "Footprint" "${m.def.kicadFootprint}" (at ${fmt(sx)} ${fmt(sy + halfH + 5.2)} 0))
+    (in_bom yes) (on_board yes) (dnp no)
+    (property "Reference" "${fpRef}" (at ${fmt(sx)} ${fmt(sy - 20.32)} 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "${m.def.kicadValue}" (at ${fmt(sx)} ${fmt(sy + 20.32)} 0) (effects (font (size 1.27 1.27))))
+    (property "Footprint" "${m.def.kicadFootprint}" (at ${fmt(sx)} ${fmt(sy + 22.86)} 0) (effects (font (size 1.27 1.27)) hide))
+    (instances
+      (project "${slug}"
+        (path "/"
+          (reference "${fpRef}") (unit 1)
+        )
+      )
+    )
   )`);
 
-    // Emit real wires + global labels for every connected pin
-    const wireStub = 6.35;
-    leftPorts.forEach((p, pi) => {
-      const py = -((leftPorts.length - 1) * pinPitch) / 2 + pi * pinPitch;
-      const tipX = sx - halfW - pinLen;
-      const tipY = sy + py;
-      const net = nets.find((n) => n.nodes.some((nd) => nd.moduleId === m.id && nd.portId === p.id));
-      if (net) {
-        schWires.push(
-          `  (wire (pts (xy ${fmt(tipX)} ${fmt(tipY)}) (xy ${fmt(tipX - wireStub)} ${fmt(tipY)})) (stroke (width 0) (type default)))`
-        );
-        schLabels.push(
-          `  (global_label "${net.name}" (shape bidirectional) (at ${fmt(tipX - wireStub)} ${fmt(tipY)} 180) (effects (font (size 1.15 1.15))))`
-        );
-        if (net.bus === 'power' || net.bus === 'gnd') {
-          schJunctions.push(`  (junction (at ${fmt(tipX)} ${fmt(tipY)}) (diameter 0))`);
-        }
+    // Connect real wires to exact REAL pin tip coordinates parsed from the .kicad_sym definition
+    const connectedTips = new Set<string>();
+    for (const port of m.def.ports) {
+      const net = nets.find((n) => n.nodes.some((nd) => nd.moduleId === m.id && nd.portId === port.id));
+      if (!net) continue;
+      const realPin = symAsset.portPinMap[port.id];
+      if (!realPin) {
+        throw new Error(`Strict invariant violated: port "${m.dslName}.${port.id}" has no mapped real pin on "${m.def.kicadLibId}".`);
       }
-    });
 
-    rightPorts.forEach((p, pi) => {
-      const py = -((rightPorts.length - 1) * pinPitch) / 2 + pi * pinPitch;
-      const tipX = sx + halfW + pinLen;
-      const tipY = sy + py;
-      const net = nets.find((n) => n.nodes.some((nd) => nd.moduleId === m.id && nd.portId === p.id));
-      if (net) {
-        schWires.push(
-          `  (wire (pts (xy ${fmt(tipX)} ${fmt(tipY)}) (xy ${fmt(tipX + wireStub)} ${fmt(tipY)})) (stroke (width 0) (type default)))`
-        );
-        schLabels.push(
-          `  (global_label "${net.name}" (shape bidirectional) (at ${fmt(tipX + wireStub)} ${fmt(tipY)} 0) (effects (font (size 1.15 1.15))))`
-        );
-        if (net.bus === 'power' || net.bus === 'gnd') {
-          schJunctions.push(`  (junction (at ${fmt(tipX)} ${fmt(tipY)}) (diameter 0))`);
-        }
-      }
-    });
+      // In KiCad .kicad_sym, symbol local Y+ points UP while sheet Y+ points DOWN
+      const tipX = sx + realPin.x;
+      const tipY = sy - realPin.y;
+      const tipKey = `${fmt(tipX)},${fmt(tipY)}`;
+      if (connectedTips.has(tipKey)) continue;
+      connectedTips.add(tipKey);
+
+      // Outward wire vector is opposite the pin's inward pointing angle
+      const rad = ((realPin.angle + 180) * Math.PI) / 180;
+      const stubLen = 5.08;
+      const endX = tipX + Math.round(Math.cos(rad)) * stubLen;
+      const endY = tipY - Math.round(Math.sin(rad)) * stubLen;
+      const labelAngle = Math.round(Math.cos(rad)) < 0 ? 180 : Math.round(Math.cos(rad)) > 0 ? 0 : Math.round(Math.sin(rad)) > 0 ? 90 : 270;
+
+      schWires.push(
+        `  (wire (pts (xy ${fmt(tipX)} ${fmt(tipY)}) (xy ${fmt(endX)} ${fmt(endY)})) (stroke (width 0) (type default)))`
+      );
+      schLabels.push(
+        `  (global_label "${net.name}" (shape bidirectional) (at ${fmt(endX)} ${fmt(endY)} ${labelAngle}) (effects (font (size 1.0 1.0))))`
+      );
+    }
   });
 
-  // Ensure any valid pinEndOffset usage stays accurate if extended
-  void pinEndOffset;
-
-  const schContent = `(kicad_sch (version 20250114) (generator "pcb-creator-studio-ir") (generator_version "10.0")
+  const schContent = `(kicad_sch (version 20250114) (generator "pcb-creator-studio-ir") (generator_version "${genVer}")
   (uuid "8a12d9e0-4c0b-4f19-a6d2-10f0a4b88d01")
   (paper "A4")
   (title_block
-    (title "${board.className} — Monolithic Schematic")
+    (title "${board.className}")
     (date "${new Date().toISOString().slice(0, 10)}")
     (rev "1.0")
-    (comment 1 "Compiled from declarative ${slug}.py via real IR compiler (target: KiCad 10)")
+    (comment 1 "Compiled from ${slug}.py using real installed KiCad libraries")
     (comment 2 "Stripped breakout headers: ${strippedHeaders.join(', ')}")
   )
   (lib_symbols
@@ -320,7 +268,7 @@ ${schLabels.join('\n')}
 )
 `;
 
-  // --- KiCad 10 PCB (.kicad_pcb) with rich footprints, silkscreen, real drill pads, copper tracks, vias, zones ---
+  // --- 2. Real KiCad PCB (.kicad_pcb) using VERBATIM .kicad_mod footprints ---
   const netIndex = new Map<string, number>();
   const netLines: string[] = ['  (net 0 "")'];
   nets.forEach((n, idx) => {
@@ -331,27 +279,31 @@ ${schLabels.join('\n')}
 
   const footprintBlocks = layout.footprints
     .map((fp) => {
+      const fpAsset = resolved.footprints[fp.kicadFootprint];
+      if (!fpAsset) {
+        throw new Error(`Strict invariant violated: missing resolved footprint "${fp.kicadFootprint}" for "${fp.refDes}".`);
+      }
+      const mod = modules.find((m) => m.id === fp.id);
+      const symAsset = mod ? resolved.symbols[`__mod:${mod.id}`] ?? resolved.symbols[mod.def.kicadLibId] : undefined;
+
+      // Bind nets strictly via real symbol pin number -> real footprint pad number
+      const padNetMap: Record<string, { id: number; name: string }> = {};
+      if (mod && symAsset) {
+        for (const port of mod.def.ports) {
+          const net = nets.find((n) => n.nodes.some((nd) => nd.moduleId === mod.id && nd.portId === port.id));
+          const realPin = symAsset.portPinMap[port.id];
+          if (net && realPin) {
+            const nid = netIndex.get(net.name) ?? 0;
+            if (nid > 0) {
+              padNetMap[realPin.number] = { id: nid, name: net.name };
+            }
+          }
+        }
+      }
+
       const cx = fp.xMm + fp.wMm / 2;
       const cy = fp.yMm + fp.hMm / 2;
-      const gfxLines = buildFootprintGraphics(fp);
-      const padLines = fp.pads
-        .map((p) => {
-          const nid = p.netName ? netIndex.get(p.netName) ?? 0 : 0;
-          const rx = fmt(p.xMm - cx);
-          const ry = fmt(p.yMm - cy);
-          if (p.shape === 'circle') {
-            const drill = fmt(Math.max(0.6, Math.min(1.2, p.wMm * 0.55)));
-            return `    (pad "${p.padNumber}" thru_hole circle (at ${rx} ${ry}) (size ${fmt(p.wMm)} ${fmt(p.hMm)}) (drill ${drill}) (layers "*.Cu" "*.Mask") (net ${nid} "${p.netName}"))`;
-          }
-          return `    (pad "${p.padNumber}" smd rect (at ${rx} ${ry}) (size ${fmt(p.wMm)} ${fmt(p.hMm)}) (layers "F.Cu" "F.Paste" "F.Mask") (net ${nid} "${p.netName}"))`;
-        })
-        .join('\n');
-      return `  (footprint "${fp.kicadFootprint}" (layer "F.Cu") (at ${fmt(cx)} ${fmt(cy)})
-    (property "Reference" "${fp.refDes}" (at 0 ${fmt(-fp.hMm / 2 - 1.5)}) (layer "F.SilkS"))
-    (property "Value" "${fp.value}" (at 0 ${fmt(fp.hMm / 2 + 1.8)}) (layer "F.Fab"))
-${gfxLines.join('\n')}
-${padLines}
-  )`;
+      return instantiateRealFootprint(fpAsset.rawMod, fp.kicadFootprint, cx, cy, fp.refDes, fp.value, padNetMap);
     })
     .join('\n');
 
@@ -362,23 +314,21 @@ ${padLines}
     )
     .join('\n');
 
-  const mountingHolesBlock = board.mountingHoles
-    ? [
-        [4, 4],
-        [W - 4, 4],
-        [4, H - 4],
-        [W - 4, H - 4],
-      ]
-        .map(
-          ([hx, hy], idx) => `  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at ${fmt(hx)} ${fmt(hy)})
-    (property "Reference" "H${idx + 1}" (at 0 -3.2) (layer "F.SilkS"))
-    (property "Value" "M3" (at 0 3.2) (layer "F.Fab"))
-    (fp_circle (center 0 0) (end 2.9 0) (stroke (width 0.15) (type solid)) (fill none) (layer "F.CrtYd"))
-    (pad "1" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))
-  )`
-        )
-        .join('\n')
-    : '  ;; Mounting holes disabled';
+  const mhId = 'MountingHole:MountingHole_3.2mm_M3';
+  const mhAsset = resolved.footprints[mhId];
+  const mountingHolesBlock =
+    board.mountingHoles && mhAsset
+      ? [
+          [4, 4],
+          [W - 4, 4],
+          [4, H - 4],
+          [W - 4, H - 4],
+        ]
+          .map(([hx, hy], idx) =>
+            instantiateRealFootprint(mhAsset.rawMod, mhId, hx, hy, `H${idx + 1}`, 'M3', {})
+          )
+          .join('\n')
+      : '  ;; Mounting holes disabled';
 
   const segmentLines: string[] = [];
   for (const tr of layout.routedTracks) {
@@ -403,7 +353,7 @@ ${padLines}
   const gndNetId = netIndex.get('GND') ?? 0;
   const pourStartX = layout.isolationSlots.length > 0 ? layout.isolationSlots[0].xMm + layout.isolationSlots[0].wMm + 1 : 1;
 
-  const pcbContent = `(kicad_pcb (version 20241229) (generator "pcb-creator-studio-ir") (generator_version "10.0")
+  const pcbContent = `(kicad_pcb (version 20241229) (generator "pcb-creator-studio-ir") (generator_version "${genVer}")
   (general (thickness 1.6))
   (paper "A4")
   (layers
@@ -426,7 +376,7 @@ ${mountingHolesBlock}
 
 ${footprintBlocks}
 
-  ;; Routed Copper Segments (${segmentLines.length} segments, ${layout.metrics.totalTrackLengthMm}mm total)
+  ;; Routed Copper Segments (${segmentLines.length} segments)
 ${segmentLines.join('\n')}
 
   ;; Layer Transition Vias
@@ -443,7 +393,6 @@ ${
 )
 `;
 
-  // --- KiCad Custom Design Rules (.kicad_dru) ---
   const druContent = `(version 1)
 
 # Generated by PCB Creator Studio from ${slug}.py
@@ -478,16 +427,16 @@ ${
       project: slug,
       className: board.className,
       generatedAt: new Date().toISOString(),
+      symbolDir: resolved.symbolDir,
+      footprintDir: resolved.footprintDir,
       board,
       strippedHeaders,
       modules: modules.map((m) => ({
         dslName: m.dslName,
         typeKey: m.typeKey,
+        symbol: m.def.kicadLibId,
         footprint: m.def.kicadFootprint,
         value: m.def.kicadValue,
-        tags: m.tags,
-        edgePosition: m.edgePosition,
-        isolationGapMm: m.isolationGapMm,
       })),
       nets,
     },
@@ -508,8 +457,8 @@ ${
 
   const buildPipelinePy = `#!/usr/bin/env python3
 """
-Local KiCad 10 & atopile CLI Build Runner for ${slug}
-Supports Linux, macOS, and Windows (Program Files\\KiCad\\10.0\\bin\\kicad-cli.exe).
+Strict Local KiCad & atopile CLI Build Runner for ${slug}
+Exits non-zero if any kicad-cli step fails (zero silent fallback).
 """
 import os
 import shutil
@@ -519,7 +468,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-BUILD.mkdir(exist_ok=True)
 
 
 def find_kicad_cli() -> str | None:
@@ -544,26 +492,21 @@ def find_kicad_cli() -> str | None:
     return None
 
 
-def run_if_present(executable: str | None, args: list[str], label: str) -> None:
-    if not executable:
-        print(f"[SKIP] {label}: executable not found (set KICAD_CLI_PATH or install KiCad 10).")
-        return
-    print(f"[RUN]  {label}: {executable} {' '.join(args)}")
-    subprocess.run([executable, *args], check=True)
-
-
 def main() -> None:
-    atopile_bin = shutil.which("atopile")
     kicad_bin = find_kicad_cli()
-    if kicad_bin:
-        ver = subprocess.run([kicad_bin, "--version"], capture_output=True, text=True, check=False).stdout.strip()
-        print(f"[INFO] Using kicad-cli {ver} ({kicad_bin})")
-    run_if_present(atopile_bin, ["build", str(ROOT / "${slug}.py")], "atopile DSL compile")
-    run_if_present(kicad_bin, ["sch", "erc", "--format", "json", "--output", str(BUILD / "kicad_erc.json"), str(BUILD / "${slug}.kicad_sch")], "KiCad 10 ERC")
-    run_if_present(kicad_bin, ["pcb", "drc", "--format", "json", "--output", str(BUILD / "kicad_drc.json"), str(BUILD / "${slug}.kicad_pcb")], "KiCad 10 DRC")
-    run_if_present(kicad_bin, ["pcb", "export", "svg", "--layers", "F.Cu,B.Cu,F.SilkS,Edge.Cuts", "--output", str(BUILD / "svg" / "${slug}_pcb.svg"), str(BUILD / "${slug}.kicad_pcb")], "KiCad 10 PCB SVG")
-    run_if_present(kicad_bin, ["sch", "export", "svg", "--output", str(BUILD / "svg"), str(BUILD / "${slug}.kicad_sch")], "KiCad 10 Sch SVG")
-    run_if_present(kicad_bin, ["pcb", "export", "gerbers", "--output", str(BUILD / "gerbers"), str(BUILD / "${slug}.kicad_pcb")], "Gerber Export")
+    if not kicad_bin:
+        print("[ERROR] kicad-cli not found. Install KiCad 10 or set KICAD_CLI_PATH.", file=sys.stderr)
+        sys.exit(1)
+    sch = BUILD / "${slug}.kicad_sch"
+    pcb = BUILD / "${slug}.kicad_pcb"
+    if not sch.exists() or not pcb.exists():
+        print("[ERROR] Missing validated .kicad_sch / .kicad_pcb in build/. Resolve validation_errors.json first.", file=sys.stderr)
+        sys.exit(1)
+    (BUILD / "svg").mkdir(exist_ok=True)
+    subprocess.run([kicad_bin, "sch", "export", "svg", "--output", str(BUILD / "svg"), str(sch)], check=True)
+    subprocess.run([kicad_bin, "pcb", "export", "svg", "--layers", "F.Cu,B.Cu,F.SilkS,Edge.Cuts", "--output", str(BUILD / "svg" / "${slug}_pcb.svg"), str(pcb)], check=True)
+    subprocess.run([kicad_bin, "sch", "erc", "--format", "json", "--output", str(BUILD / "kicad_erc.json"), str(sch)], check=True)
+    subprocess.run([kicad_bin, "pcb", "drc", "--format", "json", "--output", str(BUILD / "kicad_drc.json"), str(pcb)], check=True)
 
 
 if __name__ == "__main__":
