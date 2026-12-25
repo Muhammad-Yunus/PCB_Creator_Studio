@@ -1,4 +1,10 @@
-import type { RealBBox, RealFootprintPad, ResolvedKiCadAssets } from '../shared/kicadExporter.ts';
+import {
+  buildSchematicRefPlan,
+  type RealBBox,
+  type RealFootprintPad,
+  type ResolvedKiCadAssets,
+  type ResolvedSupportPartAsset,
+} from '../shared/kicadExporter.ts';
 import type {
   BusType,
   CompiledIR,
@@ -21,6 +27,7 @@ interface WorldBox {
 
 interface PlacedMeta {
   id: string;
+  parentId?: string;
   dslName: string;
   typeKey: string;
   title: string;
@@ -48,6 +55,8 @@ interface PlacedMeta {
   edgePosition?: EdgePosition;
   highVoltage?: boolean;
   isPowerEntry?: boolean;
+  isSupport?: boolean;
+  supportGroup?: ResolvedSupportPartAsset['group'];
 }
 
 interface NetSpec {
@@ -61,8 +70,9 @@ interface NetSpec {
 const GRID_MM = 0.25;
 const EDGE_MARGIN_MM = 2.0;
 const TRACE_EDGE_MARGIN_MM = 0.75;
-const ROUTE_CHANNEL_GAP_MM = 2.8;
-const CRYSTAL_MCU_GAP_MM = 1.0;
+const ROUTE_CHANNEL_GAP_MM = 2.4;
+const SUPPORT_GAP_MM = 0.55;
+const CRYSTAL_MCU_GAP_MM = 0.75;
 const ROTATIONS = [0, 90, 180, 270] as const;
 
 function r4(n: number): number {
@@ -144,10 +154,29 @@ function pathLength(points: Array<{ x: number; y: number }>): number {
   return len;
 }
 
-function priorityRank(bus: BusType): number {
+function classifyNetBus(netName: string, fallback: BusType = 'uart'): BusType {
+  const u = netName.toUpperCase();
+  if (u === 'GND' || u === 'AGND' || u === 'VSS' || u === 'VSSA') return 'gnd';
+  if (u === 'VDD_3V3' || u === '+5V' || u.startsWith('VIN_')) return 'power';
+  if (u.startsWith('HSE_') || u === 'W5500_XI' || u === 'W5500_XO') return 'clock';
+  if (u.startsWith('SPI')) return 'spi';
+  if (u.startsWith('ETH_')) return 'spi'; // high-speed Ethernet differential/PHY priority
+  if (u.startsWith('USB')) return 'usb';
+  if (u.startsWith('CAN')) return 'can';
+  if (u.startsWith('I2C')) return 'i2c';
+  if (u.startsWith('USART') || u.startsWith('RS485_')) return 'uart';
+  if (u.startsWith('SWD')) return 'swd';
+  if (u.startsWith('RELAY_')) return 'relay';
+  return fallback;
+}
+
+function priorityRank(bus: BusType, netName = ''): number {
+  const u = netName.toUpperCase();
+  if (u.startsWith('HSE_') || u === 'W5500_XI' || u === 'W5500_XO') return 0;
+  if (u.startsWith('ETH_')) return 1;
   const map: Record<BusType, number> = {
     clock: 0,
-    spi: 1,
+    spi: 2,
     usb: 2,
     can: 3,
     i2c: 4,
@@ -162,16 +191,16 @@ function priorityRank(bus: BusType): number {
 
 function busWeight(bus: BusType): number {
   const map: Record<BusType, number> = {
-    clock: 6.0,
-    spi: 4.0,
+    clock: 7.0,
+    spi: 4.5,
     usb: 4.0,
     can: 2.8,
     i2c: 2.4,
     uart: 2.2,
-    swd: 1.5,
+    swd: 1.6,
     relay: 1.2,
-    power: 0.75,
-    gnd: 0.35,
+    power: 0.9,
+    gnd: 0.25,
   };
   return map[bus] ?? 1.0;
 }
@@ -181,21 +210,21 @@ function edgeTargetPoint(edge: EdgePosition | undefined, W: number, H: number, l
   const lw = W - logicLeft;
   switch (edge) {
     case 'top_right':
-      return { x: W - 12, y: 12 };
+      return { x: W - 18, y: 12 };
     case 'top_left':
-      return { x: logicLeft + 12, y: 12 };
+      return { x: logicLeft + 18, y: 12 };
     case 'top_center':
-      return { x: logicLeft + lw * 0.5, y: 12 };
+      return { x: logicLeft + lw * 0.56, y: 12 };
     case 'bottom_left':
-      return { x: logicLeft + 12, y: H - 12 };
+      return { x: logicLeft + 16, y: H - 9 };
     case 'bottom_right':
-      return { x: W - 12, y: H - 12 };
+      return { x: W - 16, y: H - 9 };
     case 'bottom_center':
-      return { x: logicLeft + lw * 0.5, y: H - 12 };
+      return { x: logicLeft + lw * 0.5, y: H - 9 };
     case 'left':
-      return { x: logicLeft + 12, y: H * 0.5 };
+      return { x: logicLeft + 5, y: H * 0.5 };
     case 'right':
-      return { x: W - 12, y: H * 0.5 };
+      return { x: W - 5, y: H * 0.5 };
     default:
       return null;
   }
@@ -346,8 +375,8 @@ function buildWorldPads(
 
 /**
  * Real geometry-driven PCB placement + DRC-aware 2-layer grid A* router operating STRICTLY
- * on real parsed `.kicad_mod` pads, drill sizes, and `F.CrtYd` courtyard bounding boxes.
- * Zero fake coordinates, zero silent overlapping courtyards, zero mid-air dangling tracks.
+ * on ALL real parsed `.kicad_mod` pads, drill sizes, and `F.CrtYd` courtyard bounding boxes
+ * matching the expanded modular schematic 1-to-1 (ICs, crystals, passives, diodes, connectors).
  */
 export function solveAndRouteRealPcb(
   compiled: CompiledIR,
@@ -360,6 +389,8 @@ export function solveAndRouteRealPcb(
   const { board, modules, nets, dslDiagnostics } = compiled;
   const W = board.widthMm;
   const H = board.heightMm;
+
+  const { moduleRefMap, supportRefMap } = buildSchematicRefPlan(compiled, resolved);
 
   const hasRelays = modules.some((m) => m.def.highVoltage);
   const relayMod = modules.find((m) => m.def.highVoltage);
@@ -375,8 +406,8 @@ export function solveAndRouteRealPcb(
   const mhId = 'MountingHole:MountingHole_3.2mm_M3';
   const mhAsset = resolved.footprints[mhId];
   const mhRadius = mhAsset
-    ? Math.max(Math.abs(mhAsset.courtyard.maxX), Math.abs(mhAsset.courtyard.maxY), 3.45) + 0.8
-    : 4.25;
+    ? Math.max(Math.abs(mhAsset.courtyard.maxX), Math.abs(mhAsset.courtyard.maxY), 3.45) + 0.5
+    : 3.95;
   const mountingHoles = board.mountingHoles
     ? [
         { x: 4, y: 4, r: mhRadius },
@@ -386,7 +417,7 @@ export function solveAndRouteRealPcb(
       ]
     : [];
 
-  // Map every module's real pad numbers -> portId & netName
+  // Map every main IC module's real pad numbers -> portId & netName (DSL ports + extraIcPins!)
   const modBindings = new Map<
     string,
     { padNumToPort: Map<string, string>; padNumToNet: Map<string, string>; fpAsset: ResolvedKiCadAssets['footprints'][string] }
@@ -408,80 +439,92 @@ export function solveAndRouteRealPcb(
         padNumToNet.set(realPin.number, matchedNet.name);
       }
     }
-    // Ensure STM32 PD0/PD1 are bound to HSE_IN_8MHZ / HSE_OUT_8MHZ for crystal routing
-    if (mod.typeKey === 'stm32f103.BluePillCore') {
-      const oscInPin = symAsset.portPinMap['OSC_IN']?.number ?? '5';
-      const oscOutPin = symAsset.portPinMap['OSC_OUT']?.number ?? '6';
-      if (!padNumToNet.has(oscInPin)) padNumToNet.set(oscInPin, 'HSE_IN_8MHZ');
-      if (!padNumToNet.has(oscOutPin)) padNumToNet.set(oscOutPin, 'HSE_OUT_8MHZ');
+    const circuit = resolved.resolvedModules?.[mod.id];
+    if (circuit) {
+      for (const ep of circuit.extraIcPins) {
+        if (!padNumToNet.has(ep.pin.number)) {
+          padNumToNet.set(ep.pin.number, ep.net);
+          padNumToPort.set(ep.pin.number, ep.pin.name || ep.pin.number);
+        }
+      }
     }
     modBindings.set(mod.id, { padNumToPort, padNumToNet, fpAsset });
   }
 
-  // Clean single-part reference designators (U1, U2, U3..., K1..., Y1)
-  const coreMod = modules.find((m) => m.typeKey === 'stm32f103.BluePillCore') ?? modules[0];
-  let uIdx = 1;
-  let jIdx = 1;
-  let kIdx = 1;
-  const refByModId = new Map<string, string>();
-  if (coreMod) {
-    refByModId.set(coreMod.id, 'U1');
-    uIdx = 2;
+  // Collect ALL expanded support components (matching .kicad_sch 1-to-1!)
+  interface SupportSpec {
+    id: string;
+    parentMod: (typeof modules)[number];
+    sp: ResolvedSupportPartAsset;
+    refDes: string;
+    padNumToPort: Map<string, string>;
+    padNumToNet: Map<string, string>;
   }
+  const allSupports: SupportSpec[] = [];
   for (const mod of modules) {
-    if (refByModId.has(mod.id)) continue;
-    if (mod.typeKey === 'relay_4ch.QuadRelayModule') {
-      refByModId.set(mod.id, `K${kIdx++}`);
-    } else if (mod.typeKey.toLowerCase().includes('swd')) {
-      refByModId.set(mod.id, `J${jIdx++}`);
-    } else {
-      refByModId.set(mod.id, `U${uIdx++}`);
+    const circuit = resolved.resolvedModules?.[mod.id];
+    if (!circuit) continue;
+    for (const sp of circuit.supportParts) {
+      const padNumToPort = new Map<string, string>();
+      const padNumToNet = new Map<string, string>();
+      for (const pb of sp.pinBindings) {
+        padNumToPort.set(pb.pin.number, pb.pin.name || pb.pin.number);
+        padNumToNet.set(pb.pin.number, pb.net);
+      }
+      const id = `${mod.id}__${sp.key}`;
+      const refDes = supportRefMap.get(`${mod.id}:${sp.key}`) ?? `${sp.refPrefix}?`;
+      allSupports.push({ id, parentMod: mod, sp, refDes, padNumToPort, padNumToNet });
     }
   }
 
-  // Build net metadata map including HSE crystal nets
+  // Build net metadata map including all expanded sub-circuit nets
   const netSpecMap = new Map<string, NetSpec>();
   for (const n of nets) {
     netSpecMap.set(n.name, {
       name: n.name,
-      bus: n.bus,
+      bus: classifyNetBus(n.name, n.bus),
       netclass: n.netclass,
       widthMm: n.widthMm,
       locked: n.critical || n.bus === 'clock',
     });
   }
-  if (coreMod?.typeKey === 'stm32f103.BluePillCore') {
-    if (!netSpecMap.has('HSE_IN_8MHZ')) {
-      netSpecMap.set('HSE_IN_8MHZ', {
-        name: 'HSE_IN_8MHZ',
-        bus: 'clock',
-        netclass: board.hseNetclass || 'CLK_8MHZ',
-        widthMm: 0.2,
-        locked: true,
-      });
-    }
-    if (!netSpecMap.has('HSE_OUT_8MHZ')) {
-      netSpecMap.set('HSE_OUT_8MHZ', {
-        name: 'HSE_OUT_8MHZ',
-        bus: 'clock',
-        netclass: board.hseNetclass || 'CLK_8MHZ',
-        widthMm: 0.2,
-        locked: true,
-      });
-    }
+  const ensureNetSpec = (netName: string) => {
+    if (netSpecMap.has(netName)) return;
+    const bus = classifyNetBus(netName, 'uart');
+    netSpecMap.set(netName, {
+      name: netName,
+      bus,
+      netclass:
+        bus === 'clock'
+          ? board.hseNetclass || 'CLK_8MHZ'
+          : bus === 'power'
+          ? 'PWR'
+          : bus === 'gnd'
+          ? 'PWR_GND'
+          : 'SIGNAL',
+      widthMm: bus === 'power' ? board.powerTrackMm : board.signalTrackMm,
+      locked: bus === 'clock',
+    });
+  };
+  for (const b of modBindings.values()) {
+    for (const net of b.padNumToNet.values()) ensureNetSpec(net);
+  }
+  for (const sup of allSupports) {
+    for (const net of sup.padNumToNet.values()) ensureNetSpec(net);
   }
 
   const hitsAnyConstraint = (
     box: WorldBox,
     others: PlacedMeta[],
     gapMm: number,
-    isHighVoltage: boolean
+    isHighVoltage: boolean,
+    edgeAllowanceMm = EDGE_MARGIN_MM
   ): boolean => {
     if (
-      box.minX < EDGE_MARGIN_MM ||
-      box.minY < EDGE_MARGIN_MM ||
-      box.maxX > W - EDGE_MARGIN_MM ||
-      box.maxY > H - EDGE_MARGIN_MM
+      box.minX < edgeAllowanceMm ||
+      box.minY < edgeAllowanceMm ||
+      box.maxX > W - edgeAllowanceMm ||
+      box.maxY > H - edgeAllowanceMm
     ) {
       return true;
     }
@@ -505,9 +548,9 @@ export function solveAndRouteRealPcb(
     return false;
   };
 
-  // --- STAGE 1: Real Geometry-Driven Placement ---
   const placed: PlacedMeta[] = [];
-  const makeMeta = (mod: (typeof modules)[number], cx: number, cy: number, rotDeg: number): PlacedMeta => {
+
+  const makeModMeta = (mod: (typeof modules)[number], cx: number, cy: number, rotDeg: number): PlacedMeta => {
     const b = modBindings.get(mod.id)!;
     const wc = rotatedWorldBox(cx, cy, rotDeg, b.fpAsset.courtyard);
     const { placed: pPads, all } = buildWorldPads(
@@ -525,7 +568,7 @@ export function solveAndRouteRealPcb(
       typeKey: mod.typeKey,
       title: mod.def.title,
       category: mod.def.category,
-      refDes: refByModId.get(mod.id) ?? 'U?',
+      refDes: moduleRefMap.get(mod.id) ?? 'U?',
       value: mod.def.kicadValue,
       kicadFootprint: mod.def.kicadFootprint,
       cx,
@@ -542,201 +585,77 @@ export function solveAndRouteRealPcb(
     };
   };
 
-  // 1A. Place Core MCU near logical center (0°), clamped strictly away from edges/holes/slots
-  if (coreMod) {
-    const prefCx = r2(logicLeftMm + (W - logicLeftMm - EDGE_MARGIN_MM) * 0.42);
-    const prefCy = r2(H * 0.48);
-    const b = modBindings.get(coreMod.id)!;
-    let bestPos = { x: prefCx, y: prefCy };
-    if (hitsAnyConstraint(rotatedWorldBox(prefCx, prefCy, 0, b.fpAsset.courtyard), placed, ROUTE_CHANNEL_GAP_MM, Boolean(coreMod.def.highVoltage))) {
-      let bestDist = Infinity;
-      for (let x = logicLeftMm + 4; x <= W - EDGE_MARGIN_MM - 4; x += 2) {
-        for (let y = EDGE_MARGIN_MM + 4; y <= H - EDGE_MARGIN_MM - 4; y += 2) {
-          const wc = rotatedWorldBox(x, y, 0, b.fpAsset.courtyard);
-          if (hitsAnyConstraint(wc, placed, ROUTE_CHANNEL_GAP_MM, Boolean(coreMod.def.highVoltage))) continue;
-          const d = distSq(x, y, prefCx, prefCy);
-          if (d < bestDist) {
-            bestDist = d;
-            bestPos = { x, y };
-          }
-        }
-      }
-    }
-    placed.push(makeMeta(coreMod, bestPos.x, bestPos.y, 0));
-  }
-
-  // 1B. Place Y1 HSE Crystal strictly outside U1 real F.CrtYd, minimizing real pad5↔1 + pad6↔2 lengths
-  const xtalId = 'Crystal:Crystal_SMD_HC49-SD';
-  const xtalAsset = resolved.footprints[xtalId];
-  const mcuMeta = placed.find((p) => p.typeKey === 'stm32f103.BluePillCore');
-  const xtalPadNet = new Map<string, string>([
-    ['1', 'HSE_IN_8MHZ'],
-    ['2', 'HSE_OUT_8MHZ'],
-  ]);
-  const xtalPadPort = new Map<string, string>([
-    ['1', 'IN'],
-    ['2', 'OUT'],
-  ]);
-
-  if (mcuMeta && xtalAsset) {
-    const u1In = mcuMeta.allWorldPads.find((p) => p.netName === 'HSE_IN_8MHZ' || p.number === '5');
-    const u1Out = mcuMeta.allWorldPads.find((p) => p.netName === 'HSE_OUT_8MHZ' || p.number === '6');
-    const targetX = u1In && u1Out ? (u1In.x + u1Out.x) / 2 : mcuMeta.worldCourtyard.minX - 6;
-    const targetY = u1In && u1Out ? (u1In.y + u1Out.y) / 2 : mcuMeta.cy;
-
-    let bestScore = Infinity;
-    let bestCfg: { cx: number; cy: number; rotDeg: number } | null = null;
-
-    for (const rotDeg of ROTATIONS) {
-      for (let x = targetX - 18; x <= targetX + 18; x += 0.75) {
-        for (let y = targetY - 18; y <= targetY + 18; y += 0.75) {
-          const cx = r2(x);
-          const cy = r2(y);
-          const wc = rotatedWorldBox(cx, cy, rotDeg, xtalAsset.courtyard);
-          if (hitsAnyConstraint(wc, placed, CRYSTAL_MCU_GAP_MM, false)) continue;
-
-          const p1Local = xtalAsset.realPads.find((p) => p.number === '1') ?? { x: -3.85, y: 0 };
-          const p2Local = xtalAsset.realPads.find((p) => p.number === '2') ?? { x: 3.85, y: 0 };
-          const p1 = transformLocalPoint(cx, cy, rotDeg, p1Local.x, p1Local.y);
-          const p2 = transformLocalPoint(cx, cy, rotDeg, p2Local.x, p2Local.y);
-          const d1 = u1In ? Math.hypot(p1.x - u1In.x, p1.y - u1In.y) : 10;
-          const d2 = u1Out ? Math.hypot(p2.x - u1Out.x, p2.y - u1Out.y) : 10;
-          // Prefer minimum total length AND matched leg lengths so HSE pair stays balanced
-          const score = d1 + d2 + 0.5 * Math.abs(d1 - d2);
-          if (score < bestScore) {
-            bestScore = score;
-            bestCfg = { cx, cy, rotDeg };
-          }
-        }
-      }
-    }
-
-    if (bestCfg) {
-      const wc = rotatedWorldBox(bestCfg.cx, bestCfg.cy, bestCfg.rotDeg, xtalAsset.courtyard);
-      const { placed: pPads, all } = buildWorldPads(
-        bestCfg.cx,
-        bestCfg.cy,
-        bestCfg.rotDeg,
-        xtalAsset.realPads,
-        'hse_crystal',
-        xtalPadPort,
-        xtalPadNet
-      );
-      placed.push({
-        id: 'hse_crystal',
-        dslName: 'hse_crystal',
-        typeKey: 'crystal.HSE_8MHz',
-        title: 'HSE 8MHz Crystal',
-        category: 'core',
-        refDes: 'Y1',
-        value: '8MHz',
-        kicadFootprint: xtalId,
-        cx: bestCfg.cx,
-        cy: bestCfg.cy,
-        rotDeg: bestCfg.rotDeg,
-        localCourtyard: xtalAsset.courtyard,
-        localPads: xtalAsset.realPads,
-        worldCourtyard: wc,
-        pads: pPads,
-        allWorldPads: all,
-      });
-    }
-  }
-
-  // 1C. Score & place every remaining module using real pad-to-pad weighted HPWL across 4 rotations
-  const remainingMods = modules.filter((m) => !coreMod || m.id !== coreMod.id);
-  const sharedNetScore = (mId: string, peers: PlacedMeta[]): number => {
-    const peerIds = new Set(peers.map((p) => p.id));
-    let s = 0;
-    for (const n of nets) {
-      if (n.nodes.some((nd) => nd.moduleId === mId) && n.nodes.some((nd) => peerIds.has(nd.moduleId))) {
-        s += busWeight(n.bus);
-      }
-    }
-    return s;
+  const makeSupportMeta = (sup: SupportSpec, cx: number, cy: number, rotDeg: number): PlacedMeta => {
+    const wc = rotatedWorldBox(cx, cy, rotDeg, sup.sp.footprint.courtyard);
+    const { placed: pPads, all } = buildWorldPads(
+      cx,
+      cy,
+      rotDeg,
+      sup.sp.footprint.realPads,
+      sup.id,
+      sup.padNumToPort,
+      sup.padNumToNet
+    );
+    return {
+      id: sup.id,
+      parentId: sup.parentMod.id,
+      dslName: `${sup.parentMod.dslName}.${sup.sp.key}`,
+      typeKey: `support.${sup.sp.refPrefix}`,
+      title: `${sup.parentMod.dslName} ${sup.sp.value}`,
+      category: sup.parentMod.def.category,
+      refDes: sup.refDes,
+      value: sup.sp.value,
+      kicadFootprint: sup.sp.kicadFootprint,
+      cx,
+      cy,
+      rotDeg,
+      localCourtyard: sup.sp.footprint.courtyard,
+      localPads: sup.sp.footprint.realPads,
+      worldCourtyard: wc,
+      pads: pPads,
+      allWorldPads: all,
+      isSupport: true,
+      supportGroup: sup.sp.group,
+    };
   };
 
-  remainingMods.sort((a, b) => sharedNetScore(b.id, placed) - sharedNetScore(a.id, placed));
-
-  const scoreCandidate = (
-    mod: (typeof modules)[number],
-    cx: number,
-    cy: number,
-    rotDeg: number,
-    peers: PlacedMeta[]
-  ): number => {
-    const b = modBindings.get(mod.id)!;
-    const wc = rotatedWorldBox(cx, cy, rotDeg, b.fpAsset.courtyard);
-    let cost = 0;
-
-    // 1. Real connected pad-to-pad weighted Euclidean length (all matched nets against already-placed peers)
-    const { placed: candPads } = buildWorldPads(cx, cy, rotDeg, b.fpAsset.realPads, mod.id, b.padNumToPort, b.padNumToNet);
-    const byNet = new Map<string, PlacedPad[]>();
-    for (const p of peers) {
-      for (const pd of p.pads) {
-        if (!byNet.has(pd.netName)) byNet.set(pd.netName, []);
-        byNet.get(pd.netName)!.push(pd);
-      }
+  /**
+   * Finds the closest non-colliding placement around `(targetX, targetY)` inside optional search box.
+   */
+  const placeNearTarget = (
+    courtyard: RealBBox,
+    targetX: number,
+    targetY: number,
+    rotOrder: readonly number[],
+    isHV: boolean,
+    opts?: {
+      minGapList?: number[];
+      radius?: number;
+      step?: number;
+      edgeAllowance?: number;
+      scoreExtra?: (cx: number, cy: number, rotDeg: number) => number;
     }
-
-    for (const cp of candPads) {
-      const peerPads = byNet.get(cp.netName);
-      if (!peerPads || peerPads.length === 0) continue;
-      let minD = Infinity;
-      for (const pp of peerPads) {
-        const d = Math.hypot(cp.xMm - pp.xMm, cp.yMm - pp.yMm);
-        if (d < minD) minD = d;
-      }
-      const bus = netSpecMap.get(cp.netName)?.bus ?? 'uart';
-      cost += minD * busWeight(bus);
-    }
-
-    // 2. Moderate edge affinity for connectors/power entry/transceivers matching declared edgePosition
-    const prefEdge = edgeTargetPoint(mod.edgePosition, W, H, logicLeftMm);
-    if (prefEdge) {
-      cost += Math.hypot(cx - prefEdge.x, cy - prefEdge.y) * 0.45;
-    } else if (mod.tags.includes('POWER_ENTRY')) {
-      const edgeDist = Math.min(cx, W - cx, cy, H - cy);
-      cost += edgeDist * 0.25;
-    }
-
-    // 3. Encourage generous fanout spacing around high-pin-count packages (LQFP-48 etc.)
-    const isFinePitch = b.fpAsset.realPads.length >= 16;
-    for (const other of peers) {
-      const gx = Math.max(0, Math.max(other.worldCourtyard.minX - wc.maxX, wc.minX - other.worldCourtyard.maxX));
-      const gy = Math.max(0, Math.max(other.worldCourtyard.minY - wc.maxY, wc.minY - other.worldCourtyard.maxY));
-      const gap = Math.hypot(gx, gy);
-      const wantGap = isFinePitch || other.allWorldPads.length >= 16 ? 5.0 : 2.8;
-      if (gap < wantGap) {
-        cost += (wantGap - gap) * 8.0;
-      }
-    }
-
-    // 4. Tiny tie-break preference for 0° upright orientation
-    if (rotDeg !== 0) cost += 0.2;
-
-    return cost;
-  };
-
-  const findBestPlacement = (
-    mod: (typeof modules)[number],
-    peers: PlacedMeta[]
   ): { cx: number; cy: number; rotDeg: number } => {
-    const b = modBindings.get(mod.id)!;
-    const isHV = Boolean(mod.def.highVoltage);
-    const xStart = isHV ? EDGE_MARGIN_MM : logicLeftMm;
-    const xEnd = isHV && isolationSlots.length > 0 ? isolationSlots[0].xMm - EDGE_MARGIN_MM : W - EDGE_MARGIN_MM;
+    const gaps = opts?.minGapList ?? [SUPPORT_GAP_MM, 0.25, 0.05];
+    const radius = opts?.radius ?? Math.max(W, H);
+    const step = opts?.step ?? 1.5;
+    const edgeAllow = opts?.edgeAllowance ?? EDGE_MARGIN_MM;
+    const xMin = Math.max(isHV ? edgeAllow : logicLeftMm, targetX - radius);
+    const xMax = Math.min(isHV && isolationSlots.length > 0 ? isolationSlots[0].xMm - edgeAllow : W - edgeAllow, targetX + radius);
+    const yMin = Math.max(edgeAllow, targetY - radius);
+    const yMax = Math.min(H - edgeAllow, targetY + radius);
 
-    for (const gap of [ROUTE_CHANNEL_GAP_MM, 0.9, 0.35]) {
+    for (const gap of gaps) {
       let bestCost = Infinity;
       let best: { cx: number; cy: number; rotDeg: number } | null = null;
-      const step = 2.0;
-      for (const rotDeg of ROTATIONS) {
-        for (let x = xStart + 1.5; x <= xEnd - 1.5; x += step) {
-          for (let y = EDGE_MARGIN_MM + 1.5; y <= H - EDGE_MARGIN_MM - 1.5; y += step) {
-            const wc = rotatedWorldBox(x, y, rotDeg, b.fpAsset.courtyard);
-            if (hitsAnyConstraint(wc, peers, gap, isHV)) continue;
-            const c = scoreCandidate(mod, x, y, rotDeg, peers);
+      for (const rotDeg of rotOrder) {
+        for (let x = xMin; x <= xMax; x += step) {
+          for (let y = yMin; y <= yMax; y += step) {
+            const wc = rotatedWorldBox(x, y, rotDeg, courtyard);
+            if (hitsAnyConstraint(wc, placed, gap, isHV, edgeAllow)) continue;
+            const dCost = Math.hypot(x - targetX, y - targetY);
+            const extra = opts?.scoreExtra ? opts.scoreExtra(x, y, rotDeg) : 0;
+            const c = dCost + extra;
             if (c < bestCost) {
               bestCost = c;
               best = { cx: r2(x), cy: r2(y), rotDeg };
@@ -747,32 +666,253 @@ export function solveAndRouteRealPcb(
       if (best) return best;
     }
 
-    // Honest fallback coordinate inside board bounds — DRC will explicitly report overlap if still colliding
+    // Fallback global scan with minimal clearance before ever returning colliding position
+    if (radius < Math.max(W, H)) {
+      return placeNearTarget(courtyard, targetX, targetY, rotOrder, isHV, {
+        minGapList: [0.35, 0.1, 0.02],
+        radius: Math.max(W, H),
+        step: 2.0,
+        edgeAllowance: 1.0,
+        scoreExtra: opts?.scoreExtra,
+      });
+    }
+
+    return { cx: r2(Math.max(6, Math.min(W - 6, targetX))), cy: r2(Math.max(6, Math.min(H - 6, targetY))), rotDeg: rotOrder[0] ?? 0 };
+  };
+
+  // --- STAGE 1: Real-World Zoned Component Placement (ALL 45 Parts!) ---
+  const coreMod = modules.find((m) => m.typeKey === 'stm32f103.BluePillCore') ?? modules[0];
+
+  // TIER 1: Lock board-edge connectors FIRST along real board perimeter
+  const edgeConnectors = allSupports.filter((s) => s.sp.refPrefix === 'J');
+  for (const jc of edgeConnectors) {
+    const cyB = jc.sp.footprint.courtyard;
+    const hw = (cyB.maxX - cyB.minX) / 2;
+    const hh = (cyB.maxY - cyB.minY) / 2;
+    let tx = W * 0.5;
+    let ty = H * 0.5;
+    let rots: readonly number[] = ROTATIONS;
+
+    if (jc.sp.key === 'j_rj45') {
+      // Ethernet MagJack opens outward along declared top/bottom/side edge
+      const edgePt = edgeTargetPoint(jc.parentMod.edgePosition ?? board.rj45Edge, W, H, logicLeftMm);
+      tx = edgePt ? edgePt.x : W * 0.65;
+      ty = Math.max(hh + 1.5, edgePt ? edgePt.y : hh + 2);
+      if (ty < H * 0.35) {
+        ty = hh + 1.2;
+        rots = [180, 0];
+      }
+    } else if (jc.sp.key === 'j_rs485') {
+      const edgePt = edgeTargetPoint(jc.parentMod.edgePosition ?? board.rs485Edge, W, H, logicLeftMm);
+      tx = edgePt ? Math.min(W - hw - 9, Math.max(hw + 9, edgePt.x)) : W - hw - 10;
+      ty = H - hh - 1.5;
+      rots = [0, 180];
+    } else if (jc.sp.key === 'j_pwr') {
+      tx = Math.max(logicLeftMm + hw + 10, 16);
+      ty = H - hh - 1.5;
+      rots = [0, 180];
+    } else if (jc.sp.key === 'j_swd') {
+      tx = logicLeftMm + Math.min(hw, hh) + 1.8;
+      ty = H * 0.48;
+      rots = [0, 90, 180, 270];
+    } else if (jc.sp.key === 'j_can') {
+      tx = W - hw - 1.8;
+      ty = H * 0.5;
+      rots = [90, 270, 0, 180];
+    }
+
+    const pos = placeNearTarget(cyB, tx, ty, rots, false, {
+      minGapList: [1.5, 0.8, 0.3],
+      radius: 18,
+      step: 1.5,
+      edgeAllowance: 1.0,
+    });
+    placed.push(makeSupportMeta(jc, pos.cx, pos.cy, pos.rotDeg));
+  }
+
+  // TIER 2: Place primary ICs in their clean functional zones aligned to their connectors
+  const zoneTargetForModule = (mod: (typeof modules)[number]): { x: number; y: number } => {
+    const ownConn = placed.find((p) => p.isSupport && p.parentId === mod.id && p.typeKey === 'support.J');
+    if (mod.typeKey === 'stm32f103.BluePillCore') {
+      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.34), y: r2(H * 0.48) };
+    }
+    if (mod.typeKey === 'w5500.EthernetModule') {
+      if (ownConn) {
+        return {
+          x: r2(Math.max(logicLeftMm + 16, Math.min(W - 14, ownConn.cx))),
+          y: r2(Math.max(18, Math.min(H - 18, ownConn.cy + 20))),
+        };
+      }
+      return { x: r2(W * 0.68), y: r2(H * 0.52) };
+    }
+    if (mod.typeKey === 'max485.Transceiver') {
+      if (ownConn) {
+        return { x: r2(ownConn.cx - 4), y: r2(Math.max(16, ownConn.cy - 13)) };
+      }
+      return { x: r2(W * 0.72), y: r2(H * 0.72) };
+    }
+    if (mod.typeKey === 'bme280.EnvSensor') {
+      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.32), y: r2(Math.max(10, H * 0.16)) };
+    }
+    if (mod.typeKey === 'PowerSupply_24V_3V3') {
+      if (ownConn) {
+        return { x: r2(Math.max(logicLeftMm + 8, ownConn.cx + 4)), y: r2(Math.max(16, ownConn.cy - 14)) };
+      }
+      return { x: r2(logicLeftMm + 16), y: r2(H * 0.76) };
+    }
+    return { x: r2(W * 0.5), y: r2(H * 0.5) };
+  };
+
+  const orderedIcs = [...modules].sort((a, b) => {
+    if (coreMod && a.id === coreMod.id) return -1;
+    if (coreMod && b.id === coreMod.id) return 1;
+    const rank = (tk: string) =>
+      tk === 'w5500.EthernetModule'
+        ? 1
+        : tk === 'PowerSupply_24V_3V3'
+        ? 2
+        : tk === 'max485.Transceiver'
+        ? 3
+        : tk === 'bme280.EnvSensor'
+        ? 4
+        : 5;
+    return rank(a.typeKey) - rank(b.typeKey);
+  });
+
+  for (const mod of orderedIcs) {
+    const b = modBindings.get(mod.id)!;
+    const zt = zoneTargetForModule(mod);
+    const isFine = b.fpAsset.realPads.length >= 16;
+    const isCore = coreMod && mod.id === coreMod.id;
+    // Keep MCU upright at 0° as the anchor, and let every other IC (including W5500!) auto-orient
+    // to minimize real pin-to-pin wirelength to already-placed connectors and parent MCUs.
+    const rots = isCore ? ([0] as const) : ROTATIONS;
+    const pos = placeNearTarget(b.fpAsset.courtyard, zt.x, zt.y, rots, Boolean(mod.def.highVoltage), {
+      minGapList: isFine ? [4.2, 2.8, 1.5, 0.75] : [2.8, 1.5, 0.7],
+      radius: 20,
+      step: 1.5,
+      edgeAllowance: EDGE_MARGIN_MM,
+      scoreExtra: isCore
+        ? undefined
+        : (cx, cy, rotDeg) => {
+            let hpwl = 0;
+            for (const lp of b.fpAsset.realPads) {
+              const net = b.padNumToNet.get(lp.number);
+              if (!net || net === 'GND' || net === 'VDD_3V3' || net === '+5V' || net === 'VIN_5V') continue;
+              const wp = transformLocalPoint(cx, cy, rotDeg, lp.x, lp.y);
+              let best = Infinity;
+              for (const other of placed) {
+                for (const op of other.allWorldPads) {
+                  if (op.netName === net) {
+                    const d = Math.hypot(wp.x - op.x, wp.y - op.y);
+                    if (d < best) best = d;
+                  }
+                }
+              }
+              if (best < Infinity) hpwl += best;
+            }
+            return hpwl * 0.45;
+          },
+    });
+    placed.push(makeModMeta(mod, pos.cx, pos.cy, pos.rotDeg));
+  }
+
+  // Helper: compute centroid of target pads belonging ONLY to the parent IC / paired connector / paired crystal
+  const parentPadCentroid = (
+    sup: SupportSpec,
+    matchNets: Set<string>,
+    preferRefPrefix?: string
+  ): { x: number; y: number } | null => {
+    const pts: Array<{ x: number; y: number }> = [];
+    for (const pm of placed) {
+      if (pm.id !== sup.parentMod.id && pm.parentId !== sup.parentMod.id) continue;
+      if (preferRefPrefix && !pm.refDes.startsWith(preferRefPrefix)) continue;
+      for (const pd of pm.allWorldPads) {
+        if (pd.netName && matchNets.has(pd.netName)) {
+          pts.push({ x: pd.x, y: pd.y });
+        }
+      }
+    }
+    if (pts.length === 0) return null;
     return {
-      cx: r2((xStart + xEnd) / 2),
-      cy: r2(H / 2),
-      rotDeg: 0,
+      x: pts.reduce((s, p) => s + p.x, 0) / pts.length,
+      y: pts.reduce((s, p) => s + p.y, 0) / pts.length,
     };
   };
 
-  for (const mod of remainingMods) {
-    const best = findBestPlacement(mod, placed);
-    placed.push(makeMeta(mod, best.cx, best.cy, best.rotDeg));
-  }
+  // TIER 3: Place crystals (Y1 8MHz, Y2 25MHz) tightly beside their parent IC's real oscillator pads!
+  const remainingSupports = allSupports.filter((s) => s.sp.refPrefix !== 'J');
+  const supportPriority = (s: SupportSpec): number => {
+    if (s.sp.refPrefix === 'Y') return 0;
+    if (s.sp.refPrefix === 'D') return 1;
+    if (s.sp.group === 'termination') return 2;
+    if (s.sp.group === 'power_in' || s.sp.group === 'power_out') return 3;
+    if (s.sp.group === 'config_left' || s.sp.group === 'config_right') return 4;
+    if (s.sp.group === 'crystal') return 5; // load caps right beside placed crystal!
+    return 6; // decoupling caps
+  };
+  remainingSupports.sort((a, b) => supportPriority(a) - supportPriority(b));
 
-  // 1D. Single-pass refinement so earlier-placed peripherals also settle toward final peer positions
-  for (let i = 0; i < placed.length; i++) {
-    const item = placed[i];
-    if (item.id === coreMod?.id || item.id === 'hse_crystal') continue;
-    const mod = modules.find((m) => m.id === item.id);
-    if (!mod) continue;
-    const peers = placed.filter((_, j) => j !== i);
-    const curCost = scoreCandidate(mod, item.cx, item.cy, item.rotDeg, peers);
-    const cand = findBestPlacement(mod, peers);
-    const newCost = scoreCandidate(mod, cand.cx, cand.cy, cand.rotDeg, peers);
-    if (newCost + 0.5 < curCost) {
-      placed[i] = makeMeta(mod, cand.cx, cand.cy, cand.rotDeg);
+  for (const sup of remainingSupports) {
+    const parentMeta = placed.find((p) => p.id === sup.parentMod.id);
+    if (!parentMeta) continue;
+    const netSet = new Set(sup.padNumToNet.values());
+    const sigNets = new Set([...netSet].filter((n) => n !== 'GND' && n !== 'VDD_3V3' && n !== '+5V'));
+
+    // Find best local anchor point near parent IC's relevant signal pins (or midpoint to connector for terminations/diodes)
+    let anchor: { x: number; y: number } | null = null;
+    if (sup.sp.group === 'crystal' && sup.sp.refPrefix === 'C') {
+      anchor = parentPadCentroid(sup, sigNets, 'Y') ?? parentPadCentroid(sup, sigNets);
+    } else if (sup.sp.group === 'termination' || sup.sp.refPrefix === 'D') {
+      const pIc = parentPadCentroid(sup, sigNets.size > 0 ? sigNets : netSet, 'U');
+      const pConn = parentPadCentroid(sup, sigNets.size > 0 ? sigNets : netSet, 'J');
+      if (pIc && pConn) {
+        anchor = { x: (pIc.x + pConn.x) / 2, y: (pIc.y + pConn.y) / 2 };
+      } else {
+        anchor = pIc ?? pConn;
+      }
+    } else if (sigNets.size > 0) {
+      anchor = parentPadCentroid(sup, sigNets, 'U');
+    } else {
+      // Decoupling cap: hug the parent IC's VDD/GND pins directly!
+      anchor = parentPadCentroid(sup, new Set(['VDD_3V3', '+5V', 'VIN_5V']), 'U');
     }
+    const targetX = anchor ? anchor.x : parentMeta.cx;
+    const targetY = anchor ? anchor.y : parentMeta.cy;
+
+    const isCrystal = sup.sp.refPrefix === 'Y';
+    const gapList = isCrystal ? [CRYSTAL_MCU_GAP_MM, 0.4] : [SUPPORT_GAP_MM, 0.3, 0.1];
+    const scoreExtra = (cx: number, cy: number, rotDeg: number): number => {
+      // Minimize REAL pad-to-pad distance to matching nets on parent IC / crystal / connector
+      let sum = 0;
+      const { all: candPads } = buildWorldPads(cx, cy, rotDeg, sup.sp.footprint.realPads, sup.id, sup.padNumToPort, sup.padNumToNet);
+      for (const cp of candPads) {
+        if (!cp.netName) continue;
+        let minD = Infinity;
+        for (const pm of placed) {
+          if (pm.id !== sup.parentMod.id && pm.parentId !== sup.parentMod.id) continue;
+          for (const pp of pm.allWorldPads) {
+            if (pp.netName !== cp.netName) continue;
+            const d = Math.hypot(cp.x - pp.x, cp.y - pp.y);
+            if (d < minD) minD = d;
+          }
+        }
+        if (Number.isFinite(minD)) {
+          const w = cp.netName === 'GND' ? 0.15 : cp.netName === 'VDD_3V3' ? 0.4 : 1.0;
+          sum += minD * w;
+        }
+      }
+      return sum;
+    };
+
+    const pos = placeNearTarget(sup.sp.footprint.courtyard, targetX, targetY, ROTATIONS, false, {
+      minGapList: gapList,
+      radius: isCrystal ? 16 : 14,
+      step: isCrystal ? 0.75 : 1.0,
+      edgeAllowance: EDGE_MARGIN_MM,
+      scoreExtra,
+    });
+    placed.push(makeSupportMeta(sup, pos.cx, pos.cy, pos.rotDeg));
   }
 
   // --- STAGE 2: DRC-Aware 2-Layer Grid A* Router (0.25mm grid) ---
@@ -797,7 +937,7 @@ export function solveAndRouteRealPcb(
       }
       if (!blk) {
         for (const mh of mountingHoles) {
-          if (distSq(wx, wy, mh.x, mh.y) < (mh.r - 0.5) * (mh.r - 0.5)) {
+          if (distSq(wx, wy, mh.x, mh.y) < (mh.r - 0.35) * (mh.r - 0.35)) {
             blk = true;
             break;
           }
@@ -834,23 +974,22 @@ export function solveAndRouteRealPcb(
     }
   }
 
-  // Store copper occupancy: 0 = empty, >0 = netId owner, -1 = permanent/unconnected foreign obstacle
   const copperOwner = new Int16Array(totalNodes);
-  // Store F.Cu IC body keepouts (component ID index + 1) to prevent foreign traces running beneath LQFP-48 leads on F.Cu
   const fcuBodyCost = new Float32Array(layerSize);
 
-  // Stamp real component pads & soft/hard F.Cu IC interiors
+  // Stamp real component pads & soft F.Cu IC interior body keepouts
   for (const pm of placed) {
-    // Only stamp interior body keepout on SMD multi-pin packages (leave tiny 0.8mm apron free for pad escape!)
-    const padInset = pm.typeKey === 'crystal.HSE_8MHz' ? 1.5 : 1.0;
-    const bodyMinX = pm.worldCourtyard.minX + padInset;
-    const bodyMaxX = pm.worldCourtyard.maxX - padInset;
-    const bodyMinY = pm.worldCourtyard.minY + padInset;
-    const bodyMaxY = pm.worldCourtyard.maxY - padInset;
-    if (bodyMaxX > bodyMinX && bodyMaxY > bodyMinY) {
-      for (let gy = toGy(bodyMinY); gy <= toGy(bodyMaxY); gy++) {
-        for (let gx = toGx(bodyMinX); gx <= toGx(bodyMaxX); gx++) {
-          fcuBodyCost[gy * cols + gx] = 18.0; // strong preference to go around IC or drop to B.Cu!
+    if (!pm.isSupport || pm.allWorldPads.length >= 6) {
+      const padInset = pm.typeKey.includes('Y') ? 1.4 : 0.9;
+      const bodyMinX = pm.worldCourtyard.minX + padInset;
+      const bodyMaxX = pm.worldCourtyard.maxX - padInset;
+      const bodyMinY = pm.worldCourtyard.minY + padInset;
+      const bodyMaxY = pm.worldCourtyard.maxY - padInset;
+      if (bodyMaxX > bodyMinX && bodyMaxY > bodyMinY) {
+        for (let gy = toGy(bodyMinY); gy <= toGy(bodyMaxY); gy++) {
+          for (let gx = toGx(bodyMinX); gx <= toGx(bodyMaxX); gx++) {
+            fcuBodyCost[gy * cols + gx] = 22.0;
+          }
         }
       }
     }
@@ -876,20 +1015,27 @@ export function solveAndRouteRealPcb(
     }
   }
 
-  // Track occupancy for routed copper (with exact segment check & proximity inflation)
   const routedTracks: RoutedTrack[] = [];
   const vias: PcbVia[] = [];
   const viaDedup = new Set<string>();
   const unroutedPairs: Array<{ netName: string; from: { x: number; y: number }; to: { x: number; y: number } }> = [];
 
-  // Reusable A* search buffers
   const gScore = new Float32Array(totalNodes);
   const cameFrom = new Int32Array(totalNodes);
   const closed = new Uint8Array(totalNodes);
   const visitedToken = new Int32Array(totalNodes);
   let searchToken = 1;
 
-  const stampSegment = (layer: number, ax: number, ay: number, bx: number, by: number, nid: number, widthMm: number) => {
+  const stampSegment = (
+    layer: number,
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    nid: number,
+    widthMm: number,
+    onlyEmpty = false
+  ) => {
     const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (GRID_MM * 0.5)));
     const halfCells = widthMm >= 0.35 ? 1 : 0;
     for (let s = 0; s <= steps; s++) {
@@ -903,13 +1049,15 @@ export function solveAndRouteRealPcb(
           const nx = gx + dx;
           if (nx < 0 || nx >= cols) continue;
           const idx = toIdx(layer, nx, ny);
-          copperOwner[idx] = nid;
+          if (!onlyEmpty || copperOwner[idx] === 0) {
+            copperOwner[idx] = nid;
+          }
         }
       }
     }
   };
 
-  const stampVia = (x: number, y: number, nid: number) => {
+  const stampVia = (x: number, y: number, nid: number, onlyEmpty = false) => {
     const gx = toGx(x);
     const gy = toGy(y);
     for (let dy = -1; dy <= 1; dy++) {
@@ -918,10 +1066,45 @@ export function solveAndRouteRealPcb(
       for (let dx = -1; dx <= 1; dx++) {
         const nx = gx + dx;
         if (nx < 0 || nx >= cols) continue;
-        copperOwner[toIdx(0, nx, ny)] = nid;
-        copperOwner[toIdx(1, nx, ny)] = nid;
+        const i0 = toIdx(0, nx, ny);
+        const i1 = toIdx(1, nx, ny);
+        if (!onlyEmpty || copperOwner[i0] === 0) copperOwner[i0] = nid;
+        if (!onlyEmpty || copperOwner[i1] === 0) copperOwner[i1] = nid;
       }
     }
+  };
+
+  const isViaSafe = (gx: number, gy: number, nid: number, clearanceCells: number): boolean => {
+    if (gx < 1 || gx >= cols - 1 || gy < 1 || gy >= rows - 1) return false;
+    for (let dy = -clearanceCells; dy <= clearanceCells; dy++) {
+      const ny = gy + dy;
+      if (ny < 0 || ny >= rows) return false;
+      for (let dx = -clearanceCells; dx <= clearanceCells; dx++) {
+        const nx = gx + dx;
+        if (nx < 0 || nx >= cols) return false;
+        const i0 = toIdx(0, nx, ny);
+        const i1 = toIdx(1, nx, ny);
+        if (permBlocked[i0] || permBlocked[i1]) return false;
+        const o0 = copperOwner[i0];
+        const o1 = copperOwner[i1];
+        if ((o0 !== 0 && o0 !== nid) || (o1 !== 0 && o1 !== nid)) return false;
+      }
+    }
+    return true;
+  };
+
+  const isSegmentClear = (layer: number, ax: number, ay: number, bx: number, by: number, nid: number): boolean => {
+    const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (GRID_MM * 0.5)));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const gx = toGx(ax + (bx - ax) * t);
+      const gy = toGy(ay + (by - ay) * t);
+      const idx = toIdx(layer, gx, gy);
+      if (permBlocked[idx]) return false;
+      const own = copperOwner[idx];
+      if (own !== 0 && own !== nid) return false;
+    }
+    return true;
   };
 
   const isCellSafe = (
@@ -937,7 +1120,6 @@ export function solveAndRouteRealPcb(
     const own = copperOwner[idx];
     if (own !== 0 && own !== nid) return { ok: false, proxPenalty: 0 };
 
-    // 1-cell clearance ring around foreign pads/tracks (relaxed only right inside source/target pad escape!)
     let proxPenalty = 0;
     const checkForeign = (nx: number, ny: number): boolean => {
       if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) return false;
@@ -960,18 +1142,15 @@ export function solveAndRouteRealPcb(
         checkForeign(gx + 1, gy - 1) ||
         checkForeign(gx - 1, gy - 1)
       ) {
-        proxPenalty += 1.8;
+        proxPenalty += 1.6;
       }
-    } else {
-      if (
-        checkForeign(gx + 1, gy) ||
-        checkForeign(gx - 1, gy) ||
-        checkForeign(gx, gy + 1) ||
-        checkForeign(gx, gy - 1)
-      ) {
-        // Strongly steer pad escapes away from neighboring foreign pins (e.g. 0.5mm-pitch LQFP-48)
-        proxPenalty += isGoalOrStartNeighborhood ? 14.0 : 4.5;
-      }
+    } else if (
+      checkForeign(gx + 1, gy) ||
+      checkForeign(gx - 1, gy) ||
+      checkForeign(gx, gy + 1) ||
+      checkForeign(gx, gy - 1)
+    ) {
+      proxPenalty += isGoalOrStartNeighborhood ? 14.0 : 4.5;
     }
 
     if (layer === 0 && !isGoalOrStartNeighborhood) {
@@ -1015,13 +1194,12 @@ export function solveAndRouteRealPcb(
     heap.push(startNode, Math.abs(tx - sx) + Math.abs(ty - sy));
 
     let expansions = 0;
-    const maxExpansions = allowTight ? 140_000 : 90_000;
+    const maxExpansions = allowTight ? 65_000 : 38_000;
 
     while (heap.size > 0 && expansions < maxExpansions) {
       const cur = heap.pop();
       if (closed[cur] === searchToken) continue;
       if (cur === goalNode) {
-        // Reconstruct node chain
         const chain: Array<{ layer: 'F.Cu' | 'B.Cu'; x: number; y: number }> = [];
         let k = cur;
         while (k !== -1) {
@@ -1056,7 +1234,6 @@ export function solveAndRouteRealPcb(
         }
       }
 
-      // 4 orthogonal neighbors
       const dirs: Array<[number, number]> = [
         [1, 0],
         [-1, 0],
@@ -1078,7 +1255,6 @@ export function solveAndRouteRealPcb(
         if (!safe.ok && nxt !== goalNode) continue;
 
         const isBend = (prevDx !== 0 || prevDy !== 0) && (prevDx !== dx || prevDy !== dy);
-        // Classic textbook Manhattan layer bias: F.Cu slightly favors horizontal, B.Cu vertical
         const wrongDirBias = (curLayer === 0 && dy !== 0) || (curLayer === 1 && dx !== 0) ? 0.08 : 0;
         const stepCost = 1.0 + (isBend ? 0.35 : 0) + wrongDirBias + safe.proxPenalty;
         const candG = gScore[cur] + stepCost;
@@ -1093,15 +1269,13 @@ export function solveAndRouteRealPcb(
         }
       }
 
-      // Layer transition via (keep clear of foreign copper on both layers)
       if (allowVias) {
         const otherLayer = curLayer === 0 ? 1 : 0;
         const nxt = toIdx(otherLayer, cx, cy);
         if (closed[nxt] !== searchToken) {
-          const nearPadCenter =
-            (cx === sx && cy === sy) || (cx === tx && cy === ty);
+          const nearPadCenter = (cx === sx && cy === sy) || (cx === tx && cy === ty);
           const safeOther = isCellSafe(otherLayer, cx, cy, nid, allowTight, false);
-          if (!nearPadCenter && safeOther.ok && !permBlocked[nxt]) {
+          if (!nearPadCenter && safeOther.ok && isViaSafe(cx, cy, nid, allowTight ? 1 : 2)) {
             const candG = gScore[cur] + 18.0 + safeOther.proxPenalty * 0.5;
             if (visitedToken[nxt] !== searchToken || candG < gScore[nxt]) {
               visitedToken[nxt] = searchToken;
@@ -1119,7 +1293,7 @@ export function solveAndRouteRealPcb(
     return null;
   };
 
-  // Group all connected real pads by net name (including Y1 crystal pads)
+  // Group ALL connected real pads across ALL 45 placed footprints by net name
   const padsByNet = new Map<string, PlacedPad[]>();
   for (const pm of placed) {
     for (const pd of pm.pads) {
@@ -1129,21 +1303,24 @@ export function solveAndRouteRealPcb(
     }
   }
 
+  let trackCounter = 0;
   const orderedNetNames = Array.from(padsByNet.keys())
-    .filter((name) => (padsByNet.get(name)?.length ?? 0) >= 2)
+    .filter((name) => {
+      if (board.gndPour && name === 'GND') return false;
+      return (padsByNet.get(name)?.length ?? 0) >= 2;
+    })
     .sort((a, b) => {
       const ba = netSpecMap.get(a)?.bus ?? 'uart';
       const bb = netSpecMap.get(b)?.bus ?? 'uart';
-      return priorityRank(ba) - priorityRank(bb) || a.localeCompare(b);
+      return priorityRank(ba, a) - priorityRank(bb, b) || a.localeCompare(b);
     });
 
   let hseMaxLenMm: number | null = null;
-  let trackCounter = 0;
 
   for (const netName of orderedNetNames) {
     const spec = netSpecMap.get(netName) ?? {
       name: netName,
-      bus: 'uart' as BusType,
+      bus: classifyNetBus(netName, 'uart'),
       netclass: 'DEFAULT',
       widthMm: 0.2,
       locked: false,
@@ -1151,7 +1328,6 @@ export function solveAndRouteRealPcb(
     const netPads = padsByNet.get(netName)!;
     const nid = netIdMap.get(netName) ?? 1;
 
-    // Choose realistic fine-pitch-safe copper width (never cut 0.8mm wide across 0.5mm-pitch LQFP-48 pads!)
     const hasFinePitch = netPads.some((p) => {
       const owner = placed.find((m) => m.id === p.moduleId);
       return owner && owner.allWorldPads.length >= 16;
@@ -1162,14 +1338,14 @@ export function solveAndRouteRealPcb(
         : spec.bus === 'power'
         ? hasFinePitch
           ? 0.25
-          : 0.4
+          : 0.35
         : spec.bus === 'gnd'
         ? hasFinePitch
           ? 0.25
           : 0.3
-        : Math.min(0.25, Math.max(0.18, spec.widthMm));
+        : Math.min(0.22, Math.max(0.18, spec.widthMm));
 
-    // Decompose multi-pad net via Prim's Minimum Spanning Tree (exact Euclidean distances)
+    // Prim's MST decomposition across all real pads on this net
     const connected = [netPads[0]];
     const pending = netPads.slice(1);
     const mstEdges: Array<{ a: PlacedPad; b: PlacedPad }> = [];
@@ -1190,15 +1366,13 @@ export function solveAndRouteRealPcb(
       }
       const next = pending.splice(bestIdx, 1)[0];
       connected.push(next);
-      // Skip routing duplicate-pad thermal tab ties if physically overlapping/same spot within 0.05mm
       if (Math.hypot(bestA.xMm - next.xMm, bestA.yMm - next.yMm) >= 0.05) {
         mstEdges.push({ a: bestA, b: next });
       }
     }
 
-    const allowVias = spec.bus !== 'clock';
+    const allowVias = !netName.startsWith('HSE_');
     for (const edge of mstEdges) {
-      // Standard clearance pass first; tight fine-pitch escape retry second; NEVER fake a trace on failure
       let solved = runAStar(edge.a, edge.b, nid, allowVias, false);
       if (!solved) {
         solved = runAStar(edge.a, edge.b, nid, allowVias, true);
@@ -1213,7 +1387,6 @@ export function solveAndRouteRealPcb(
         continue;
       }
 
-      // Split solved path by layer transitions and snap endpoints to exact REAL pad centers
       const chunks: Array<{ layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> }> = [];
       let curChunk: { layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> } = {
         layer: solved[0].layer,
@@ -1223,7 +1396,6 @@ export function solveAndRouteRealPcb(
       for (let i = 1; i < solved.length; i++) {
         const pt = solved[i];
         if (pt.layer !== curChunk.layer) {
-          // Record single deduplicated via right at the layer transition point
           const vKey = `${netName}:${r2(pt.x)}:${r2(pt.y)}`;
           if (!viaDedup.has(vKey)) {
             viaDedup.add(vKey);
@@ -1263,8 +1435,176 @@ export function solveAndRouteRealPcb(
         }
       }
 
-      if (spec.bus === 'clock') {
+      if (netName.startsWith('HSE_')) {
         hseMaxLenMm = hseMaxLenMm === null ? r2(edgeLen) : Math.max(hseMaxLenMm, r2(edgeLen));
+      }
+    }
+  }
+
+  // After all critical signal & power nets are routed, stitch every SMD GND pad directly to the B.Cu GND plane
+  // using outward escape stubs and strict foreign-copper clearance checks so fine-pitch ICs are never blocked.
+  if (board.gndPour) {
+    const gndPads = padsByNet.get('GND') ?? [];
+    const gndNid = netIdMap.get('GND') ?? 0;
+    const ownerById = new Map<string, PlacedMeta>();
+    for (const pm of placed) ownerById.set(pm.id, pm);
+
+    for (const gp of gndPads) {
+      if (gp.shape === 'circle') continue; // thru-hole pads already penetrate B.Cu GND pour directly
+      const pm = ownerById.get(gp.moduleId);
+      // Primary outward unit vector away from parent component center
+      let ox = pm ? gp.xMm - pm.cx : 1;
+      let oy = pm ? gp.yMm - pm.cy : 0;
+      if (Math.abs(ox) >= Math.abs(oy)) {
+        ox = ox >= 0 ? 1 : -1;
+        oy = 0;
+      } else {
+        ox = 0;
+        oy = oy >= 0 ? 1 : -1;
+      }
+      const px = -oy;
+      const py = ox;
+
+      const candidateOffsets: Array<[number, number]> = [];
+      // 1. Escape straight outward first (ideal for QFP/LGA/SOIC/0603)
+      for (const d of [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]) {
+        candidateOffsets.push([ox * d, oy * d]);
+      }
+      // 2. Slight diagonal escape outward (avoids blocking adjacent pin escapes)
+      for (const d of [1.0, 1.5, 2.0, 2.5]) {
+        candidateOffsets.push([ox * d + px * 0.5, oy * d + py * 0.5]);
+        candidateOffsets.push([ox * d - px * 0.5, oy * d - py * 0.5]);
+        candidateOffsets.push([ox * d + px * 1.0, oy * d + py * 1.0]);
+        candidateOffsets.push([ox * d - px * 1.0, oy * d - py * 1.0]);
+      }
+      // 3. Fallback lateral/inward directions (incl. empty IC body center for LQFP/SOIC GND pins)
+      for (const d of [1.25, 1.75, 2.25]) {
+        candidateOffsets.push([px * d, py * d]);
+        candidateOffsets.push([-px * d, -py * d]);
+        candidateOffsets.push([-ox * d, -oy * d]);
+      }
+      if (pm && (!pm.isSupport || pm.allWorldPads.length >= 8)) {
+        for (const d of [2.5, 3.0, 3.5, 4.0]) {
+          candidateOffsets.push([-ox * d, -oy * d]);
+          candidateOffsets.push([-ox * d + px * 0.75, -oy * d + py * 0.75]);
+          candidateOffsets.push([-ox * d - px * 0.75, -oy * d - py * 0.75]);
+        }
+      }
+
+      let placedVia: { x: number; y: number } | null = null;
+      for (const clearCells of [2, 1]) {
+        for (const [dx, dy] of candidateOffsets) {
+          const vx = r4(gp.xMm + dx);
+          const vy = r4(gp.yMm + dy);
+          if (vx < 1.2 || vx > W - 1.2 || vy < 1.2 || vy > H - 1.2) continue;
+          const gx = toGx(vx);
+          const gy = toGy(vy);
+          if (!isViaSafe(gx, gy, gndNid, clearCells)) continue;
+          if (!isSegmentClear(0, gp.xMm, gp.yMm, vx, vy, gndNid)) continue;
+          placedVia = { x: vx, y: vy };
+          break;
+        }
+        if (placedVia) break;
+      }
+
+      if (placedVia) {
+        const vKey = `GND:${r2(placedVia.x)}:${r2(placedVia.y)}`;
+        if (!viaDedup.has(vKey)) {
+          viaDedup.add(vKey);
+          vias.push({ xMm: placedVia.x, yMm: placedVia.y, netName: 'GND', drillMm: 0.3, diameterMm: 0.6 });
+          stampVia(placedVia.x, placedVia.y, gndNid, true);
+        }
+        const len = r2(Math.hypot(placedVia.x - gp.xMm, placedVia.y - gp.yMm));
+        routedTracks.push({
+          id: `tr_GND_stitch_${trackCounter++}`,
+          netName: 'GND',
+          netclass: 'PWR_GND',
+          bus: 'gnd',
+          layer: 'F.Cu',
+          widthMm: 0.25,
+          locked: false,
+          points: [
+            { x: gp.xMm, y: gp.yMm },
+            { x: placedVia.x, y: placedVia.y },
+          ],
+          lengthMm: len,
+        });
+        stampSegment(0, gp.xMm, gp.yMm, placedVia.x, placedVia.y, gndNid, 0.25, true);
+      } else {
+        // Fallback: route to the nearest existing GND via or thru-hole GND pad using A*
+        const targetVias = vias.filter((v) => v.netName === 'GND');
+        let bestTarget: PlacedPad | null = null;
+        let bestDist = Infinity;
+        for (const v of targetVias) {
+          const d = distSq(gp.xMm, gp.yMm, v.xMm, v.yMm);
+          if (d < bestDist) {
+            bestDist = d;
+            bestTarget = { ...gp, xMm: v.xMm, yMm: v.yMm, shape: 'circle' };
+          }
+        }
+        for (const other of gndPads) {
+          if (other === gp) continue;
+          const d = distSq(gp.xMm, gp.yMm, other.xMm, other.yMm);
+          if (d < bestDist) {
+            bestDist = d;
+            bestTarget = other;
+          }
+        }
+        const solved = bestTarget
+          ? runAStar(gp, bestTarget, gndNid, true, false) || runAStar(gp, bestTarget, gndNid, true, true)
+          : null;
+        if (solved && solved.length > 0 && bestTarget) {
+          const chunks: Array<{ layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> }> = [];
+          let curChunk: { layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> } = {
+            layer: solved[0].layer,
+            pts: [{ x: gp.xMm, y: gp.yMm }, { x: solved[0].x, y: solved[0].y }],
+          };
+          for (let i = 1; i < solved.length; i++) {
+            const pt = solved[i];
+            if (pt.layer !== curChunk.layer) {
+              const vKey = `GND:${r2(pt.x)}:${r2(pt.y)}`;
+              if (!viaDedup.has(vKey)) {
+                viaDedup.add(vKey);
+                vias.push({ xMm: r4(pt.x), yMm: r4(pt.y), netName: 'GND', drillMm: 0.3, diameterMm: 0.6 });
+                stampVia(pt.x, pt.y, gndNid, true);
+              }
+              chunks.push(curChunk);
+              curChunk = { layer: pt.layer, pts: [{ x: pt.x, y: pt.y }] };
+            } else {
+              curChunk.pts.push({ x: pt.x, y: pt.y });
+            }
+          }
+          curChunk.pts.push({ x: bestTarget.xMm, y: bestTarget.yMm });
+          chunks.push(curChunk);
+
+          for (const ch of chunks) {
+            const merged = mergeCollinear(ch.pts);
+            if (merged.length < 2) continue;
+            const len = r2(pathLength(merged));
+            if (len < 0.01) continue;
+            routedTracks.push({
+              id: `tr_GND_fan_${trackCounter++}`,
+              netName: 'GND',
+              netclass: 'PWR_GND',
+              bus: 'gnd',
+              layer: ch.layer,
+              widthMm: 0.2,
+              locked: false,
+              points: merged,
+              lengthMm: len,
+            });
+            const lIdx = ch.layer === 'F.Cu' ? 0 : 1;
+            for (let k = 1; k < merged.length; k++) {
+              stampSegment(lIdx, merged[k - 1].x, merged[k - 1].y, merged[k].x, merged[k].y, gndNid, 0.2, true);
+            }
+          }
+        } else if (bestTarget) {
+          unroutedPairs.push({
+            netName: 'GND',
+            from: { x: gp.xMm, y: gp.yMm },
+            to: { x: bestTarget.xMm, y: bestTarget.yMm },
+          });
+        }
       }
     }
   }
@@ -1438,7 +1778,8 @@ export function solveAndRouteRealPcb(
     };
   });
 
-  const uniqueRoutedNets = new Set(routedTracks.map((t) => t.netName));
+  const orderedNetSet = new Set(orderedNetNames);
+  const uniqueRoutedNets = new Set(routedTracks.map((t) => t.netName).filter((n) => orderedNetSet.has(n)));
   const totalPads = placed.reduce((sum, p) => sum + p.allWorldPads.length, 0);
   const totalTrackLengthMm = r2(routedTracks.reduce((sum, t) => sum + t.lengthMm, 0));
   const boardArea = Math.max(1, W * H);

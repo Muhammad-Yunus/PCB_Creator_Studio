@@ -215,6 +215,67 @@ function instantiateRealFootprint(
 }
 
 /**
+ * Deterministic 1-to-1 reference designator assignment shared by BOTH `.kicad_sch`
+ * and `.kicad_pcb` so every IC (U#), crystal (Y#), connector (J#), diode (D#),
+ * resistor (R#), and capacitor (C#) matches identically across schematic and board.
+ */
+export function buildSchematicRefPlan(
+  compiled: CompiledIR,
+  resolved: ResolvedKiCadAssets
+): {
+  orderedModules: CompiledIR['modules'];
+  moduleRefMap: Map<string, string>;
+  supportRefMap: Map<string, string>;
+} {
+  const { modules, nets } = compiled;
+  const coreMod = modules.find((m) => m.typeKey === 'stm32f103.BluePillCore') ?? modules[0];
+  const sharedNetCount = (aId: string, bId: string): number =>
+    nets.filter(
+      (n) =>
+        n.bus !== 'power' &&
+        n.bus !== 'gnd' &&
+        n.nodes.some((nd) => nd.moduleId === aId) &&
+        n.nodes.some((nd) => nd.moduleId === bId)
+    ).length;
+
+  const orderedModules = [...modules].sort((a, b) => {
+    if (coreMod && a.id === coreMod.id) return -1;
+    if (coreMod && b.id === coreMod.id) return 1;
+    if (!coreMod) return 0;
+    const sa = sharedNetCount(coreMod.id, a.id);
+    const sb = sharedNetCount(coreMod.id, b.id);
+    if (sb !== sa) return sb - sa;
+    return 0;
+  });
+
+  const moduleRefMap = new Map<string, string>();
+  const supportRefMap = new Map<string, string>();
+  const counters: Record<string, number> = { U: 0, K: 0, R: 0, C: 0, Y: 0, J: 0, D: 0 };
+  const nextRef = (prefix: keyof typeof counters): string => {
+    counters[prefix] = (counters[prefix] ?? 0) + 1;
+    return `${prefix}${counters[prefix]}`;
+  };
+
+  for (const mod of orderedModules) {
+    if (mod.typeKey === 'relay_4ch.QuadRelayModule') {
+      moduleRefMap.set(mod.id, nextRef('K'));
+    } else if (mod.typeKey.toLowerCase().includes('swd')) {
+      moduleRefMap.set(mod.id, nextRef('J'));
+    } else {
+      moduleRefMap.set(mod.id, nextRef('U'));
+    }
+    const circuit = resolved.resolvedModules?.[mod.id];
+    if (circuit) {
+      for (const sp of circuit.supportParts) {
+        supportRefMap.set(`${mod.id}:${sp.key}`, nextRef(sp.refPrefix));
+      }
+    }
+  }
+
+  return { orderedModules, moduleRefMap, supportRefMap };
+}
+
+/**
  * Generates real KiCad `.kicad_sch` / `.kicad_pcb` files STRICTLY from real resolved
  * `.kicad_sym` symbols and `.kicad_mod` footprints read off disk.
  * Throws immediately if `resolved.ok` is false — zero silent fallbacks or fake graphics.
@@ -265,33 +326,7 @@ export function generateStrictKiCadArtifacts(
     }
   };
 
-  // Sequential unique refDes counters for expanded support parts
-  const refCounters: Record<string, number> = { R: 0, C: 0, Y: 0, J: 0, D: 0 };
-  const nextRef = (prefix: 'R' | 'C' | 'Y' | 'J' | 'D'): string => {
-    refCounters[prefix] = (refCounters[prefix] ?? 0) + 1;
-    return `${prefix}${refCounters[prefix]}`;
-  };
-
-  // Order modules: core MCU first, then peers ranked by direct connection count to MCU
-  const coreMod = modules.find((m) => m.typeKey === 'stm32f103.BluePillCore') ?? modules[0];
-  const sharedNetCount = (aId: string, bId: string): number =>
-    nets.filter(
-      (n) =>
-        n.bus !== 'power' &&
-        n.bus !== 'gnd' &&
-        n.nodes.some((nd) => nd.moduleId === aId) &&
-        n.nodes.some((nd) => nd.moduleId === bId)
-    ).length;
-
-  const orderedModules = [...modules].sort((a, b) => {
-    if (coreMod && a.id === coreMod.id) return -1;
-    if (coreMod && b.id === coreMod.id) return 1;
-    if (!coreMod) return 0;
-    const sa = sharedNetCount(coreMod.id, a.id);
-    const sb = sharedNetCount(coreMod.id, b.id);
-    if (sb !== sa) return sb - sa;
-    return 0;
-  });
+  const { orderedModules, moduleRefMap, supportRefMap } = buildSchematicRefPlan(compiled, resolved);
 
   // Helper to emit a real symbol instance + optional caption
   const emitSymbolInstance = (
@@ -547,17 +582,17 @@ export function generateStrictKiCadArtifacts(
     ensureLibSymbol(symAsset);
     const circuit = resolved.resolvedModules?.[m.id];
     const fpMatch = layout.footprints.find((f) => f.id === m.id);
-    const refDes = normalizeRefDes(fpMatch?.refDes ?? '', `U${idx + 1}`);
+    const refDes = normalizeRefDes(fpMatch?.refDes ?? moduleRefMap.get(m.id) ?? '', `U${idx + 1}`);
     const bbox: RealBBox = symAsset.bbox ?? { minX: -12.7, minY: -12.7, maxX: 12.7, maxY: 12.7 };
     const icLeftExt = Math.max(5.08, -bbox.minX);
     const icRightExt = Math.max(5.08, bbox.maxX);
     const icTopExt = Math.max(5.08, bbox.maxY);
     const icBotExt = Math.max(5.08, -bbox.minY);
 
-    // Pre-assign unique refDes to every support part inside this module
+    // Pre-assign unique refDes from shared schematic+PCB ref plan
     const supportWithRef = (circuit?.supportParts ?? []).map((sp) => ({
       sp,
-      refDes: nextRef(sp.refPrefix),
+      refDes: supportRefMap.get(`${m.id}:${sp.key}`) ?? `${sp.refPrefix}?`,
     }));
 
     const byGroup = (g: ResolvedSupportPartAsset['group']) => supportWithRef.filter((x) => x.sp.group === g);
@@ -590,15 +625,15 @@ export function generateStrictKiCadArtifacts(
       leftStripW = Math.max(leftStripW, cols * 22.86 + 12.7);
     }
 
-    // Right strip width
+    // Right strip width (extra gap so IC right labels e.g. W5500_EXRES1 never touch J2 left labels)
     let rightStripW = 0;
-    if (connectors.length > 0) rightStripW = Math.max(rightStripW, 38.1);
+    if (connectors.length > 0) rightStripW = Math.max(rightStripW, 60.96);
     if (terms.length > 0) {
       const tCols = Math.min(2, terms.length);
-      rightStripW = Math.max(rightStripW, tCols * 22.86 + 10.16);
+      rightStripW = Math.max(rightStripW, tCols * 22.86 + 15.24);
     }
     if (cfgRight.length > 0) rightStripW = Math.max(rightStripW, Math.max(2, cfgRight.length) * 15.24 + 12.7);
-    if (pwrOut.length > 0) rightStripW = Math.max(rightStripW, 35.56);
+    if (pwrOut.length > 0) rightStripW = Math.max(rightStripW, 38.1);
 
     const icZoneW = icLeftExt + icRightExt + icStubMarginX * 2;
     const decapZoneW = decaps.length > 0 ? decaps.length * 15.24 + 25.4 : 0;
@@ -885,7 +920,7 @@ export function generateStrictKiCadArtifacts(
 
       if (connectors.length > 0) {
         connectors.forEach((item, i) => {
-          const px = snap254(rightBaseX + 20.32);
+          const px = snap254(rightBaseX + 35.56);
           const py = snap254(rightCursorY + 15.24 + i * 38.1);
           placeSupportPart(item.sp, px, py, item.refDes);
         });
