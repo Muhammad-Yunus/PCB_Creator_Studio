@@ -185,19 +185,59 @@ function extractLibrarySymbols(symFileText: string): Map<string, string> {
 }
 
 /**
+ * Escapes regex special characters for safe literal substitution.
+ */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Finds all top-level or nested S-expression blocks starting with `(<keyword><ws>` outside quoted strings.
+ */
+function findSexprBlocks(src: string, keyword: string): string[] {
+  const blocks: string[] = [];
+  const prefix = `(${keyword}`;
+  let i = 0;
+  let inStr = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inStr = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      i++;
+      continue;
+    }
+    if (
+      ch === '(' &&
+      src.startsWith(prefix, i) &&
+      i + prefix.length < src.length &&
+      /\s/.test(src[i + prefix.length])
+    ) {
+      const end = findMatchingParen(src, i);
+      if (end === -1) break;
+      blocks.push(src.slice(i, end + 1));
+      i = end + 1;
+      continue;
+    }
+    i++;
+  }
+  return blocks;
+}
+
+/**
  * Parses all real pins from a raw `.kicad_sym` symbol block (scanning nested sub-unit symbols).
  */
 function parsePinsFromRawSymbol(rawBlock: string): ResolvedSymbolPin[] {
   const pins: ResolvedSymbolPin[] = [];
-  let idx = 0;
-  while (idx < rawBlock.length) {
-    const hit = rawBlock.indexOf('(pin ', idx);
-    if (hit === -1) break;
-    const end = findMatchingParen(rawBlock, hit);
-    if (end === -1) break;
-    const pBlock = rawBlock.slice(hit, end + 1);
-    idx = end + 1;
-
+  for (const pBlock of findSexprBlocks(rawBlock, 'pin')) {
     const eTypeMatch = pBlock.match(/^\(\s*pin\s+([a-zA-Z_]+)\s+/);
     const atMatch = pBlock.match(/\(\s*at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\s*\)/);
     const lenMatch = pBlock.match(/\(\s*length\s+(-?\d+(?:\.\d+)?)\s*\)/);
@@ -224,14 +264,7 @@ function parsePinsFromRawSymbol(rawBlock: string): ResolvedSymbolPin[] {
  */
 function parsePadNumbersFromFootprint(rawMod: string): string[] {
   const pads = new Set<string>();
-  let idx = 0;
-  while (idx < rawMod.length) {
-    const hit = rawMod.indexOf('(pad ', idx);
-    if (hit === -1) break;
-    const end = findMatchingParen(rawMod, hit);
-    if (end === -1) break;
-    const seg = rawMod.slice(hit, end + 1);
-    idx = end + 1;
+  for (const seg of findSexprBlocks(rawMod, 'pad')) {
     const m = seg.match(/^\(\s*pad\s+(?:"([^"]*)"|([^\s)]+))/);
     if (m) {
       const num = m[1] ?? m[2] ?? '';
@@ -288,11 +321,13 @@ function matchPortToRealPin(port: PortDef, realPins: ResolvedSymbolPin[]): Resol
     const exact = realPins.find((p) => norm(p.name) === t);
     if (exact) return exact;
   }
-  // 3. Common alias match (e.g. VCC/VDD, VSS/GND, RO, DI, ~{RE}/RE, DE, A, B, CS/~{CS}, SCLK/SCK)
+  // 3. Genuine electrical aliases used across official KiCad symbol libraries
   const aliases: Record<string, string[]> = {
     sck: ['sclk', 'spi_sck'],
-    cs: ['scs', 'scsn', 'nss', 'csn'],
-    vdd3v3: ['vdd', 'vcc', '3v3', 'vdda'],
+    cs: ['scs', 'scsn', 'nss', 'csn', 'csb'],
+    '3v3': ['vdd', '3v3', 'vdda', 'vdd3v3', 'vddio'],
+    vdd3v3: ['vdd', 'vcc', '3v3', 'vdda', 'vddio'],
+    vout3v3: ['vo', 'vout', 'out'],
     vss: ['gnd', 'vssa'],
     gnd: ['vss', 'gndd', 'gnda'],
     vcc: ['vdd', 'vddio', 'vin'],
@@ -401,12 +436,28 @@ export function resolveKiCadAssets(
             hint: suggestions.length > 0 ? `Closest real symbols in ${libName}: ${suggestions.join(', ')}` : `No similar symbol found in ${libName}.kicad_sym.`,
           });
         } else {
-          // Handle KiCad (extends "PARENT") inheritance strictly
-          let effectiveRaw = rawSym;
-          let pins = parsePinsFromRawSymbol(rawSym);
-          const extMatch = rawSym.match(/\(\s*extends\s+"([^"]+)"\s*\)/);
-          if (extMatch) {
+          // Follow KiCad (extends "PARENT") inheritance chains strictly (multi-level + cycle-safe)
+          let baseName = symName;
+          let baseRaw = rawSym;
+          const chain: string[] = [symName];
+          const visited = new Set<string>([symName]);
+          let inheritanceOk = true;
+
+          while (true) {
+            const extMatch = baseRaw.match(/\(\s*extends\s+"([^"]+)"\s*\)/);
+            if (!extMatch) break;
             const parentName = extMatch[1];
+            if (visited.has(parentName) || chain.length >= 16) {
+              errors.push({
+                code: 'KICAD_SYMBOL_PARENT_MISSING',
+                severity: 'error',
+                module: mod.dslName,
+                target: `${libName}:${parentName}`,
+                message: `Symbol "${libId}" has a cyclic or overly deep extends chain: ${[...chain, parentName].join(' -> ')}.`,
+              });
+              inheritanceOk = false;
+              break;
+            }
             const parentRaw = libMap.get(parentName);
             if (!parentRaw) {
               errors.push({
@@ -414,17 +465,27 @@ export function resolveKiCadAssets(
                 severity: 'error',
                 module: mod.dslName,
                 target: `${libName}:${parentName}`,
-                message: `Symbol "${libId}" extends "${parentName}", which was NOT found in "${libName}.kicad_sym".`,
+                message: `Symbol "${libId}" extends "${parentName}" (chain: ${[...chain, parentName].join(' -> ')}), which was NOT found in "${libName}.kicad_sym".`,
               });
-            } else {
-              // For standalone lib_symbols embedding in .kicad_sch, flatten to parent graphics/pins
-              // while preserving exact child properties (Reference/Value/Footprint/Datasheet)
-              pins = parsePinsFromRawSymbol(parentRaw);
-              effectiveRaw = parentRaw.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
+              inheritanceOk = false;
+              break;
             }
-          } else {
-            effectiveRaw = rawSym.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
+            visited.add(parentName);
+            chain.push(parentName);
+            baseName = parentName;
+            baseRaw = parentRaw;
           }
+
+          if (!inheritanceOk) continue;
+
+          // For standalone lib_symbols embedding in .kicad_sch, flatten to base ancestor graphics/pins
+          // while renaming both the outer symbol header AND nested sub-unit headers (e.g. PARENT_0_1 -> CHILD_0_1)
+          let effectiveRaw = baseRaw.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
+          if (baseName !== symName) {
+            const subUnitRe = new RegExp(`(\\(\\s*symbol\\s+")${escapeRegExp(baseName)}(_\\d+_\\d+")`, 'g');
+            effectiveRaw = effectiveRaw.replace(subUnitRe, `$1${symName}$2`);
+          }
+          const pins = parsePinsFromRawSymbol(baseRaw);
 
           // Strict pin compatibility check for every connected port on this module
           const usedPorts = connectedPortsByMod.get(mod.id) ?? new Set<string>();
@@ -445,13 +506,14 @@ export function resolveKiCadAssets(
               .slice(0, 12)
               .map((p) => `${p.number}:${p.name || 'unnamed'}`)
               .join(', ');
+            const chainNote = chain.length > 1 ? ` (resolved chain: ${chain.join(' -> ')})` : '';
             errors.push({
               code: 'KICAD_PIN_INCOMPATIBLE',
               severity: 'error',
               module: mod.dslName,
               target: libId,
               message: `Module "${mod.dslName}" (${mod.typeKey}) declares connected port(s) [${unmapped.join(', ')}] that do not exist in real KiCad symbol "${libId}".`,
-              hint: `Real symbol has ${pins.length} pins (e.g. ${sampleReal}${pins.length > 12 ? ', ...' : ''}). Update the module mapping instead of fabricating pins.`,
+              hint: `Real symbol has ${pins.length} pins${chainNote} (e.g. ${sampleReal}${pins.length > 12 ? ', ...' : ''}). Update the module mapping instead of fabricating pins.`,
             });
           } else {
             symbols[libId] = {

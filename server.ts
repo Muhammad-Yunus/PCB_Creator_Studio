@@ -34,6 +34,20 @@ function commandExists(cmd: string): boolean {
   }
 }
 
+function venvAtopileExists(): boolean {
+  const candidates = [
+    path.resolve('.venv', 'bin', 'atopile'),
+    path.resolve('.venv', 'Scripts', 'atopile.exe'),
+  ];
+  return candidates.some((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+}
+
 const kicadStatus = detectKiCadCli();
 const kicadLibDirs = discoverKiCadLibraryDirs(kicadStatus.executable);
 const capabilities: BackendCapabilities = {
@@ -44,7 +58,7 @@ const capabilities: BackendCapabilities = {
   kicadReason: kicadStatus.reason,
   kicadSymbolDir: kicadLibDirs.symbolDir,
   kicadFootprintDir: kicadLibDirs.footprintDir,
-  atopile: commandExists('atopile'),
+  atopile: commandExists('atopile') || venvAtopileExists(),
   compiler: 'builtin-ir-v1',
   projectsRoot: 'projects/',
 };

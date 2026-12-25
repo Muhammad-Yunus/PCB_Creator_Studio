@@ -110,6 +110,11 @@ function instantiateRealFootprint(
     `$1"${value}"`
   );
 
+  // Refresh embedded UUIDs so multiple instances of the same real .kicad_mod (e.g. LQFP-48) never collide
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    text = text.replace(/\(\s*uuid\s+"[^"]+"\s*\)/g, () => `(uuid "${globalThis.crypto.randomUUID()}")`);
+  }
+
   // Inject placement (at cx cy) immediately after the top-level (footprint "...") header
   const headerMatch = text.match(/^\(\s*footprint\s+"[^"]+"/);
   if (headerMatch) {
