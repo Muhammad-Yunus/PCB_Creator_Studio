@@ -44,12 +44,48 @@ export interface ResolvedFootprintAsset {
   courtyard: RealBBox;
 }
 
+export interface ResolvedSupportPartAsset {
+  key: string;
+  refPrefix: 'R' | 'C' | 'Y' | 'J' | 'D';
+  value: string;
+  kicadLibId: string;
+  kicadFootprint: string;
+  group:
+    | 'decoupling'
+    | 'crystal'
+    | 'config_left'
+    | 'config_right'
+    | 'connector'
+    | 'termination'
+    | 'power_in'
+    | 'power_out';
+  note?: string;
+  rotationDeg?: 0 | 90 | 180 | 270;
+  symbol: ResolvedSymbolAsset;
+  footprint: ResolvedFootprintAsset;
+  /** Resolved real pin -> net bindings (multi-pin aliases like GND/SHIELD expand cleanly). */
+  pinBindings: Array<{ pin: ResolvedSymbolPin; net: string }>;
+}
+
+export interface ResolvedModuleCircuitAsset {
+  moduleId: string;
+  frameTitle: string;
+  frameSubtitle: string;
+  engineeringNote?: string;
+  /** Real IC pins wired automatically (VDD, VDDA, VSSA, VBAT, BOOT0, NRST, PMODE, CSB, SDO, etc.). */
+  extraIcPins: Array<{ pin: ResolvedSymbolPin; net: string }>;
+  /** Real resolved supporting components forming the complete electronic module. */
+  supportParts: ResolvedSupportPartAsset[];
+}
+
 export interface ResolvedKiCadAssets {
   ok: boolean;
   symbolDir: string | null;
   footprintDir: string | null;
   symbols: Record<string, ResolvedSymbolAsset>;
   footprints: Record<string, ResolvedFootprintAsset>;
+  /** Expanded real electronic sub-circuits keyed by module instance ID. */
+  resolvedModules?: Record<string, ResolvedModuleCircuitAsset>;
   errors: KiCadValidationIssue[];
 }
 
@@ -216,9 +252,25 @@ export function generateStrictKiCadArtifacts(
   const libSymbolEntries: string[] = [];
   const emittedLibIds = new Set<string>();
   const placedSymbols: string[] = [];
+  const schGraphics: string[] = [];
+  const schTexts: string[] = [];
   const schWires: string[] = [];
   const schJunctions: string[] = [];
   const schLabels: string[] = [];
+
+  const ensureLibSymbol = (asset: ResolvedSymbolAsset) => {
+    if (!emittedLibIds.has(asset.libId)) {
+      emittedLibIds.add(asset.libId);
+      libSymbolEntries.push(asset.rawSexpr);
+    }
+  };
+
+  // Sequential unique refDes counters for expanded support parts
+  const refCounters: Record<string, number> = { R: 0, C: 0, Y: 0, J: 0, D: 0 };
+  const nextRef = (prefix: 'R' | 'C' | 'Y' | 'J' | 'D'): string => {
+    refCounters[prefix] = (refCounters[prefix] ?? 0) + 1;
+    return `${prefix}${refCounters[prefix]}`;
+  };
 
   // Order modules: core MCU first, then peers ranked by direct connection count to MCU
   const coreMod = modules.find((m) => m.typeKey === 'stm32f103.BluePillCore') ?? modules[0];
@@ -241,225 +293,25 @@ export function generateStrictKiCadArtifacts(
     return 0;
   });
 
-  // Measure real .kicad_sym bounding boxes (symbol-local Y+ up -> sheet Y+ down)
-  interface SchNodeMeta {
-    mod: (typeof modules)[number];
-    symAsset: ResolvedSymbolAsset;
-    refDes: string;
-    bbox: RealBBox;
-    leftExt: number;
-    rightExt: number;
-    topExt: number;
-    botExt: number;
-    row: number;
-    col: number;
-    sx: number;
-    sy: number;
-    hasTopPins: boolean;
-    hasBotPins: boolean;
-  }
-
-  const schNodes: SchNodeMeta[] = orderedModules.map((m, idx) => {
-    const symAsset = resolved.symbols[`__mod:${m.id}`] ?? resolved.symbols[m.def.kicadLibId];
-    if (!symAsset) {
-      throw new Error(`Strict invariant violated: missing resolved symbol for module "${m.dslName}" (${m.def.kicadLibId}).`);
-    }
-    if (!emittedLibIds.has(m.def.kicadLibId)) {
-      emittedLibIds.add(m.def.kicadLibId);
-      libSymbolEntries.push(symAsset.rawSexpr);
-    }
-
-    const bbox: RealBBox = symAsset.bbox ?? { minX: -12.7, minY: -12.7, maxX: 12.7, maxY: 12.7 };
-    const usedPins = m.def.ports
-      .filter((p) => nets.some((n) => n.nodes.some((nd) => nd.moduleId === m.id && nd.portId === p.id)))
-      .map((p) => symAsset.portPinMap[p.id])
-      .filter(Boolean);
-
-    const hasTopPins = usedPins.some((p) => Math.round(p.angle) === 270);
-    const hasBotPins = usedPins.some((p) => Math.round(p.angle) === 90);
-    const fpMatch = layout.footprints.find((f) => f.id === m.id);
-    const refDes = normalizeRefDes(fpMatch?.refDes ?? '', `U${idx + 1}`);
-
-    return {
-      mod: m,
-      symAsset,
-      refDes,
-      bbox,
-      leftExt: Math.max(5.08, -bbox.minX),
-      rightExt: Math.max(5.08, bbox.maxX),
-      topExt: Math.max(5.08, bbox.maxY),
-      botExt: Math.max(5.08, -bbox.minY),
-      row: Math.floor(idx / 3),
-      col: idx % 3,
-      sx: 0,
-      sy: 0,
-      hasTopPins,
-      hasBotPins,
-    };
-  });
-
-  // Compute dynamic column widths and row heights from real symbol bboxes + label margins
-  const numCols = Math.min(3, Math.max(1, schNodes.length));
-  const numRows = Math.ceil(schNodes.length / 3);
-  const labelMarginX = 20.32; // room for global_label stubs & readable net names
-  const busChannelMm = 35.56; // 14 * 2.54mm clean orthogonal routing channel between columns
-
-  const colLeftMax: number[] = Array(numCols).fill(0);
-  const colRightMax: number[] = Array(numCols).fill(0);
-  const rowTopMax: number[] = Array(numRows).fill(0);
-  const rowBotMax: number[] = Array(numRows).fill(0);
-
-  for (const n of schNodes) {
-    colLeftMax[n.col] = Math.max(colLeftMax[n.col], n.leftExt);
-    colRightMax[n.col] = Math.max(colRightMax[n.col], n.rightExt);
-    rowTopMax[n.row] = Math.max(rowTopMax[n.row], n.topExt + (n.hasTopPins ? 10.16 : 7.62));
-    rowBotMax[n.row] = Math.max(rowBotMax[n.row], n.botExt + (n.hasBotPins ? 10.16 : 7.62));
-  }
-
-  const colCenterX: number[] = [];
-  let cursorX = 25.4 + labelMarginX;
-  for (let c = 0; c < numCols; c++) {
-    const cx = snap254(cursorX + colLeftMax[c]);
-    colCenterX.push(cx);
-    // Widen channel between adjacent columns that share direct horizontal signal wires
-    cursorX = cx + colRightMax[c] + (c === 0 ? busChannelMm : labelMarginX * 2 + 12.7);
-  }
-
-  const rowCenterY: number[] = [];
-  let cursorY = 25.4;
-  for (let r = 0; r < numRows; r++) {
-    const cy = snap254(cursorY + rowTopMax[r]);
-    rowCenterY.push(cy);
-    cursorY = cy + rowBotMax[r] + 22.86;
-  }
-
-  let sheetMaxX = 0;
-  let sheetMaxY = 0;
-  let overlapsA4TitleBlock = false;
-  for (const n of schNodes) {
-    n.sx = colCenterX[n.col];
-    n.sy = rowCenterY[n.row];
-    const rightBound = n.sx + n.rightExt + labelMarginX;
-    const botBound = n.sy + n.botExt + 10.16;
-    if (rightBound > sheetMaxX) sheetMaxX = rightBound;
-    if (botBound > sheetMaxY) sheetMaxY = botBound;
-    // Standard KiCad A4 title block occupies roughly x >= 175, y >= 158 (page 297x210)
-    if (rightBound > 175 && botBound > 158) overlapsA4TitleBlock = true;
-  }
-
-  // Upgrade to A3 automatically when content exceeds A4 safe drawing area or hits title block
-  const useA3 = sheetMaxX > 282 || sheetMaxY > 195 || overlapsA4TitleBlock;
-  const paperSize = useA3 ? 'A3' : 'A4';
-
-  const nodeByModId = new Map<string, SchNodeMeta>();
-  for (const n of schNodes) nodeByModId.set(n.mod.id, n);
-
-  // Plan direct orthogonal Manhattan wires for 2-node signal nets between facing adjacent symbols
-  const directWiredPortKeys = new Set<string>();
-  interface DirectWirePlan {
-    netName: string;
-    a: { x: number; y: number };
-    b: { x: number; y: number };
-    channelKey: string;
-    chMinX: number;
-    chMaxX: number;
-  }
-  const directPlans: DirectWirePlan[] = [];
-
-  for (const net of nets) {
-    if (net.bus === 'power' || net.bus === 'gnd' || net.bus === 'clock') continue;
-    if (net.nodes.length !== 2) continue;
-    const [nd0, nd1] = net.nodes;
-    if (nd0.moduleId === nd1.moduleId) continue;
-    const n0 = nodeByModId.get(nd0.moduleId);
-    const n1 = nodeByModId.get(nd1.moduleId);
-    if (!n0 || !n1 || n0.row !== n1.row) continue;
-    if (Math.abs(n0.col - n1.col) !== 1) continue;
-
-    const leftNode = n0.col < n1.col ? n0 : n1;
-    const rightNode = n0.col < n1.col ? n1 : n0;
-    const leftPortId = n0.col < n1.col ? nd0.portId : nd1.portId;
-    const rightPortId = n0.col < n1.col ? nd1.portId : nd0.portId;
-
-    const pinL = leftNode.symAsset.portPinMap[leftPortId];
-    const pinR = rightNode.symAsset.portPinMap[rightPortId];
-    if (!pinL || !pinR) continue;
-
-    // Outward vector check: leftNode pin must face RIGHT (inward angle 180) and rightNode pin must face LEFT (inward angle 0)
-    const outLx = Math.round(Math.cos(((pinL.angle + 180) * Math.PI) / 180));
-    const outRx = Math.round(Math.cos(((pinR.angle + 180) * Math.PI) / 180));
-    if (outLx !== 1 || outRx !== -1) continue;
-
-    const ax = leftNode.sx + pinL.x;
-    const ay = leftNode.sy - pinL.y;
-    const bx = rightNode.sx + pinR.x;
-    const by = rightNode.sy - pinR.y;
-    if (bx - ax < 10.16) continue;
-
-    directPlans.push({
-      netName: net.name,
-      a: { x: ax, y: ay },
-      b: { x: bx, y: by },
-      channelKey: `${leftNode.row}:${leftNode.col}-${rightNode.col}`,
-      chMinX: leftNode.sx + leftNode.rightExt + 5.08,
-      chMaxX: rightNode.sx - rightNode.leftExt - 5.08,
-    });
-    directWiredPortKeys.add(`${leftNode.mod.id}:${leftPortId}`);
-    directWiredPortKeys.add(`${rightNode.mod.id}:${rightPortId}`);
-  }
-
-  // Assign distinct non-overlapping vertical 2.54mm lanes per channel, sorted by Y to minimize crossings
-  const snap127 = (v: number): number => Math.round(v / 1.27) * 1.27;
-  const plansByChannel = new Map<string, DirectWirePlan[]>();
-  for (const dp of directPlans) {
-    if (!plansByChannel.has(dp.channelKey)) plansByChannel.set(dp.channelKey, []);
-    plansByChannel.get(dp.channelKey)!.push(dp);
-  }
-  for (const list of plansByChannel.values()) {
-    list.sort((p, q) => (p.a.y + p.b.y) / 2 - (q.a.y + q.b.y) / 2);
-    const laneSpacing = 2.54;
-    const totalSpan = (list.length - 1) * laneSpacing;
-    const chMid = (list[0].chMinX + list[0].chMaxX) / 2;
-    list.forEach((dp, idx) => {
-      const laneX = snap127(chMid - totalSpan / 2 + idx * laneSpacing);
-      if (Math.abs(dp.a.y - dp.b.y) < 0.05) {
-        schWires.push(
-          `  (wire (pts (xy ${fmt(dp.a.x)} ${fmt(dp.a.y)}) (xy ${fmt(dp.b.x)} ${fmt(dp.b.y)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-      } else {
-        schWires.push(
-          `  (wire (pts (xy ${fmt(dp.a.x)} ${fmt(dp.a.y)}) (xy ${fmt(laneX)} ${fmt(dp.a.y)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-        schWires.push(
-          `  (wire (pts (xy ${fmt(laneX)} ${fmt(dp.a.y)}) (xy ${fmt(laneX)} ${fmt(dp.b.y)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-        schWires.push(
-          `  (wire (pts (xy ${fmt(laneX)} ${fmt(dp.b.y)}) (xy ${fmt(dp.b.x)} ${fmt(dp.b.y)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-      }
-      // Put a neat readable local net label on the left horizontal leg away from the lane corner
-      const lblX = snap127((dp.a.x + Math.min(laneX, dp.b.x)) / 2);
-      schLabels.push(
-        `  (label "${dp.netName}" (at ${fmt(lblX)} ${fmt(dp.a.y)} 0) (effects (font (size 0.9 0.9)) (justify bottom)) (uuid "${newUuid()}"))`
-      );
-    });
-  }
-
-  // Emit symbols with Reference & Value strictly OUTSIDE symbol boxes and clear of pin stubs
-  for (const n of schNodes) {
-    const { mod: m, symAsset, refDes, sx, sy, topExt, botExt, hasTopPins, hasBotPins } = n;
-    const refY = sy - topExt - 5.08;
-    const valY = sy + botExt + 5.08;
-    const refX = hasTopPins ? sx - n.leftExt + 1.27 : sx;
-    const valX = hasBotPins ? sx - n.leftExt + 1.27 : sx;
-    const refJustify = hasTopPins ? ' (justify right)' : '';
-    const valJustify = hasBotPins ? ' (justify right)' : '';
-
-    placedSymbols.push(`  (symbol (lib_id "${m.def.kicadLibId}") (at ${fmt(sx)} ${fmt(sy)} 0) (unit 1)
+  // Helper to emit a real symbol instance + optional caption
+  const emitSymbolInstance = (
+    libId: string,
+    x: number,
+    y: number,
+    refDes: string,
+    value: string,
+    footprintId: string,
+    refPos: { x: number; y: number; justify?: string },
+    valPos: { x: number; y: number; justify?: string },
+    rotDeg = 0
+  ) => {
+    const rJust = refPos.justify ? ` (justify ${refPos.justify})` : '';
+    const vJust = valPos.justify ? ` (justify ${valPos.justify})` : '';
+    placedSymbols.push(`  (symbol (lib_id "${libId}") (at ${fmt(x)} ${fmt(y)} ${fmt(rotDeg)}) (unit 1)
     (in_bom yes) (on_board yes) (dnp no) (uuid "${newUuid()}")
-    (property "Reference" "${refDes}" (at ${fmt(refX)} ${fmt(refY)} 0) (effects (font (size 1.27 1.27))${refJustify}))
-    (property "Value" "${m.def.kicadValue}" (at ${fmt(valX)} ${fmt(valY)} 0) (effects (font (size 1.27 1.27))${valJustify}))
-    (property "Footprint" "${m.def.kicadFootprint}" (at ${fmt(sx)} ${fmt(valY + 2.54)} 0) (effects (font (size 1.27 1.27)) hide))
+    (property "Reference" "${refDes}" (at ${fmt(refPos.x)} ${fmt(refPos.y)} 0) (effects (font (size 1.15 1.15))${rJust}))
+    (property "Value" "${value}" (at ${fmt(valPos.x)} ${fmt(valPos.y)} 0) (effects (font (size 1.05 1.05))${vJust}))
+    (property "Footprint" "${footprintId}" (at ${fmt(x)} ${fmt(valPos.y + 2.54)} 0) (effects (font (size 1.0 1.0)) hide))
     (instances
       (project "${slug}"
         (path "/"
@@ -468,62 +320,639 @@ export function generateStrictKiCadArtifacts(
       )
     )
   )`);
+  };
 
-    // Connect remaining non-directly-wired pins with clean stubs & horizontal global labels
-    const connectedTips = new Set<string>();
-    for (const port of m.def.ports) {
-      if (directWiredPortKeys.has(`${m.id}:${port.id}`)) continue;
-      const net = nets.find((nt) => nt.nodes.some((nd) => nd.moduleId === m.id && nd.portId === port.id));
-      if (!net) continue;
-      const realPin = symAsset.portPinMap[port.id];
-      if (!realPin) {
-        throw new Error(`Strict invariant violated: port "${m.dslName}.${port.id}" has no mapped real pin on "${m.def.kicadLibId}".`);
-      }
+  const addWire = (x1: number, y1: number, x2: number, y2: number) => {
+    if (Math.abs(x1 - x2) < 0.01 && Math.abs(y1 - y2) < 0.01) return;
+    schWires.push(
+      `  (wire (pts (xy ${fmt(x1)} ${fmt(y1)}) (xy ${fmt(x2)} ${fmt(y2)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
+    );
+  };
 
-      // In KiCad .kicad_sym, symbol local Y+ points UP while sheet Y+ points DOWN
-      const tipX = sx + realPin.x;
-      const tipY = sy - realPin.y;
-      const tipKey = `${fmt(tipX)},${fmt(tipY)}`;
-      if (connectedTips.has(tipKey)) continue;
-      connectedTips.add(tipKey);
+  const addJunction = (x: number, y: number) => {
+    schJunctions.push(`  (junction (at ${fmt(x)} ${fmt(y)}) (diameter 0) (color 0 0 0 0) (uuid "${newUuid()}"))`);
+  };
 
-      const rad = ((realPin.angle + 180) * Math.PI) / 180;
-      const outDx = Math.round(Math.cos(rad));
-      const outDy = -Math.round(Math.sin(rad));
+  const addGlobalLabel = (netName: string, x: number, y: number, side: 'left' | 'right', fontSize = 0.85) => {
+    const angle = side === 'left' ? 180 : 0;
+    const justify = side === 'left' ? 'right' : 'left';
+    schLabels.push(
+      `  (global_label "${netName}" (shape bidirectional) (at ${fmt(x)} ${fmt(y)} ${angle}) (effects (font (size ${fontSize} ${fontSize})) (justify ${justify})) (uuid "${newUuid()}"))`
+    );
+  };
+
+  const addText = (text: string, x: number, y: number, fontSize: number, bold = false, justify = 'left top') => {
+    const safe = text.replace(/"/g, "'");
+    const boldTok = bold ? ' bold' : '';
+    schTexts.push(
+      `  (text "${safe}" (exclude_from_sim no) (at ${fmt(x)} ${fmt(y)} 0) (effects (font (size ${fontSize} ${fontSize})${boldTok}) (justify ${justify})) (uuid "${newUuid()}"))`
+    );
+  };
+
+  const addFrameRect = (x1: number, y1: number, x2: number, y2: number) => {
+    // Use closed 5-point polyline with type dash for rock-solid KiCad 6-10 compatibility
+    schGraphics.push(
+      `  (polyline (pts (xy ${fmt(x1)} ${fmt(y1)}) (xy ${fmt(x2)} ${fmt(y1)}) (xy ${fmt(x2)} ${fmt(y2)}) (xy ${fmt(x1)} ${fmt(y2)}) (xy ${fmt(x1)} ${fmt(y1)})) (stroke (width 0.25) (type dash) (color 55 82 120 1)) (uuid "${newUuid()}"))`
+    );
+  };
+
+  // Transform a symbol-local pin point (Y+ up) into sheet coordinates (Y+ down) with rotation
+  const pinToSheet = (sx: number, sy: number, pin: ResolvedSymbolPin, rotDeg = 0) => {
+    const rad = (rotDeg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const lx = pin.x * c - pin.y * s;
+    const ly = pin.x * s + pin.y * c;
+    return {
+      x: sx + lx,
+      y: sy - ly,
+      angle: ((pin.angle + rotDeg) % 360 + 360) % 360,
+    };
+  };
+
+  const snap127 = (v: number): number => Math.round(v / 1.27) * 1.27;
+
+  /**
+   * Wires a single support part's pins cleanly using real pin tips from its `.kicad_sym`.
+   * Returns pin tip coordinates so callers can build clean shared bus rails (e.g. decoupling banks).
+   */
+  const placeSupportPart = (
+    sp: ResolvedSupportPartAsset,
+    cx: number,
+    cy: number,
+    refDes: string,
+    skipPinNets?: Set<string>
+  ): Array<{ pinNum: string; net: string; x: number; y: number; angle: number }> => {
+    ensureLibSymbol(sp.symbol);
+    const rot = sp.rotationDeg ?? 0;
+    const bbox = sp.symbol.bbox ?? { minX: -2.54, minY: -3.81, maxX: 2.54, maxY: 3.81 };
+    const isConnector = sp.refPrefix === 'J';
+    const isVertical2Pin = sp.refPrefix === 'R' || sp.refPrefix === 'C';
+
+    const refPos = isConnector
+      ? { x: cx, y: cy - Math.max(5.08, bbox.maxY) - 2.54 }
+      : isVertical2Pin
+      ? { x: cx + 2.54, y: cy - 1.27, justify: 'left' }
+      : { x: cx, y: cy - Math.max(3.81, bbox.maxY) - 2.54 };
+
+    const valPos = isConnector
+      ? { x: cx, y: cy + Math.max(5.08, -bbox.minY) + 2.54 }
+      : isVertical2Pin
+      ? { x: cx + 2.54, y: cy + 1.27, justify: 'left' }
+      : { x: cx, y: cy + Math.max(3.81, -bbox.minY) + 2.54 };
+
+    emitSymbolInstance(
+      sp.kicadLibId,
+      cx,
+      cy,
+      refDes,
+      sp.value,
+      sp.kicadFootprint,
+      refPos,
+      valPos,
+      rot
+    );
+
+    if (sp.note && !isVertical2Pin) {
+      addText(sp.note, cx, valPos.y + 2.54, 0.8, false, 'top');
+    } else if (sp.note && isVertical2Pin) {
+      addText(sp.note, cx + 2.54, cy + 3.4, 0.72, false, 'left top');
+    }
+
+    const tips: Array<{ pinNum: string; net: string; x: number; y: number; angle: number }> = [];
+    const seenTipKeys = new Set<string>();
+
+    for (const pb of sp.pinBindings) {
+      const pt = pinToSheet(cx, cy, pb.pin, rot);
+      tips.push({ pinNum: pb.pin.number, net: pb.net, x: pt.x, y: pt.y, angle: pt.angle });
+
+      if (skipPinNets && skipPinNets.has(`${pb.pin.number}:${pb.net}`)) continue;
+
+      const tipKey = `${fmt(pt.x)},${fmt(pt.y)}`;
+      if (seenTipKeys.has(tipKey)) continue;
+      seenTipKeys.add(tipKey);
+
+      const outRad = ((pt.angle + 180) * Math.PI) / 180;
+      const outDx = Math.round(Math.cos(outRad));
+      const outDy = -Math.round(Math.sin(outRad));
 
       if (outDy !== 0 && outDx === 0) {
-        // Vertical pin (e.g. top VDD / bottom GND): short vertical step + horizontal elbow right so label stays crisp & readable
-        const elbowY = tipY + outDy * 2.54;
-        const endX = tipX + 5.08;
-        schWires.push(
-          `  (wire (pts (xy ${fmt(tipX)} ${fmt(tipY)}) (xy ${fmt(tipX)} ${fmt(elbowY)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-        schWires.push(
-          `  (wire (pts (xy ${fmt(tipX)} ${fmt(elbowY)}) (xy ${fmt(endX)} ${fmt(elbowY)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-        schLabels.push(
-          `  (global_label "${net.name}" (shape bidirectional) (at ${fmt(endX)} ${fmt(elbowY)} 0) (effects (font (size 1.0 1.0)) (justify left)) (uuid "${newUuid()}"))`
-        );
+        const stubY = pt.y + outDy * 2.54;
+        addWire(pt.x, pt.y, pt.x, stubY);
+        addGlobalLabel(pb.net, pt.x, stubY, outDy < 0 ? 'right' : 'left', 0.78);
       } else {
-        const stubLen = 5.08;
-        const endX = tipX + outDx * stubLen;
-        const endY = tipY + outDy * stubLen;
-        const labelAngle = outDx < 0 ? 180 : 0;
-        const justify = outDx < 0 ? 'right' : 'left';
-        schWires.push(
-          `  (wire (pts (xy ${fmt(tipX)} ${fmt(tipY)}) (xy ${fmt(endX)} ${fmt(endY)})) (stroke (width 0) (type default)) (uuid "${newUuid()}"))`
-        );
-        schLabels.push(
-          `  (global_label "${net.name}" (shape bidirectional) (at ${fmt(endX)} ${fmt(endY)} ${labelAngle}) (effects (font (size 1.0 1.0)) (justify ${justify})) (uuid "${newUuid()}"))`
-        );
+        const stubLen = isConnector ? 3.81 : 2.54;
+        const endX = pt.x + outDx * stubLen;
+        addWire(pt.x, pt.y, endX, pt.y);
+        addGlobalLabel(pb.net, endX, pt.y, outDx < 0 ? 'left' : 'right', 0.78);
       }
     }
+
+    return tips;
+  };
+
+  /**
+   * Wires a bank of vertical 2-pin parts (e.g. decoupling caps or I2C pull-ups) side-by-side
+   * with continuous horizontal top/bottom copper rails and real junction dots.
+   */
+  const placeRailBank = (
+    parts: Array<{ sp: ResolvedSupportPartAsset; refDes: string }>,
+    startX: number,
+    centerY: number,
+    pitchMm: number,
+    options?: { tieTopNet?: string; tieBottomNet?: string; topLabelAt?: 'left' | 'right'; botLabelAt?: 'left' | 'right' }
+  ) => {
+    const topPts: Array<{ x: number; y: number; net: string }> = [];
+    const botPts: Array<{ x: number; y: number; net: string }> = [];
+
+    parts.forEach((item, idx) => {
+      const cx = snap254(startX + idx * pitchMm);
+      const skip = new Set<string>();
+      for (const pb of item.sp.pinBindings) {
+        const pt = pinToSheet(cx, centerY, pb.pin, item.sp.rotationDeg ?? 0);
+        const isTop = pt.y < centerY;
+        if (isTop && options?.tieTopNet && pb.net === options.tieTopNet) {
+          skip.add(`${pb.pin.number}:${pb.net}`);
+          topPts.push({ x: pt.x, y: pt.y, net: pb.net });
+        } else if (!isTop && options?.tieBottomNet && pb.net === options.tieBottomNet) {
+          skip.add(`${pb.pin.number}:${pb.net}`);
+          botPts.push({ x: pt.x, y: pt.y, net: pb.net });
+        }
+      }
+      placeSupportPart(item.sp, cx, centerY, item.refDes, skip);
+    });
+
+    if (topPts.length >= 2 && options?.tieTopNet) {
+      const railY = snap127(Math.min(...topPts.map((p) => p.y)) - 2.54);
+      const minX = Math.min(...topPts.map((p) => p.x));
+      const maxX = Math.max(...topPts.map((p) => p.x));
+      addWire(minX, railY, maxX, railY);
+      topPts.forEach((p, idx) => {
+        addWire(p.x, p.y, p.x, railY);
+        if (idx > 0 && idx < topPts.length - 1) addJunction(p.x, railY);
+      });
+      const lblSide = options.topLabelAt ?? 'right';
+      const lblX = lblSide === 'right' ? maxX + 2.54 : minX - 2.54;
+      addWire(lblSide === 'right' ? maxX : minX, railY, lblX, railY);
+      addGlobalLabel(options.tieTopNet, lblX, railY, lblSide, 0.8);
+    } else if (topPts.length === 1 && options?.tieTopNet) {
+      const p = topPts[0];
+      const railY = snap127(p.y - 2.54);
+      addWire(p.x, p.y, p.x, railY);
+      addWire(p.x, railY, p.x + 2.54, railY);
+      addGlobalLabel(options.tieTopNet, p.x + 2.54, railY, 'right', 0.8);
+    }
+
+    if (botPts.length >= 2 && options?.tieBottomNet) {
+      const railY = snap127(Math.max(...botPts.map((p) => p.y)) + 2.54);
+      const minX = Math.min(...botPts.map((p) => p.x));
+      const maxX = Math.max(...botPts.map((p) => p.x));
+      addWire(minX, railY, maxX, railY);
+      botPts.forEach((p, idx) => {
+        addWire(p.x, p.y, p.x, railY);
+        if (idx > 0 && idx < botPts.length - 1) addJunction(p.x, railY);
+      });
+      const lblSide = options.botLabelAt ?? 'right';
+      const lblX = lblSide === 'right' ? maxX + 2.54 : minX - 2.54;
+      addWire(lblSide === 'right' ? maxX : minX, railY, lblX, railY);
+      addGlobalLabel(options.tieBottomNet, lblX, railY, lblSide, 0.8);
+    } else if (botPts.length === 1 && options?.tieBottomNet) {
+      const p = botPts[0];
+      const railY = snap127(p.y + 2.54);
+      addWire(p.x, p.y, p.x, railY);
+      addWire(p.x, railY, p.x + 2.54, railY);
+      addGlobalLabel(options.tieBottomNet, p.x + 2.54, railY, 'right', 0.8);
+    }
+  };
+
+  /**
+   * Builds a complete self-contained framed module layout blueprint (relative to 0,0)
+   * so we can measure exact frame widths/heights and pack all frames cleanly on A3/A2.
+   */
+  interface ModuleBlueprint {
+    mod: (typeof modules)[number];
+    symAsset: ResolvedSymbolAsset;
+    refDes: string;
+    circuit: ResolvedModuleCircuitAsset | undefined;
+    w: number;
+    h: number;
+    draw: (originX: number, originY: number) => void;
   }
+
+  const blueprints: ModuleBlueprint[] = orderedModules.map((m, idx) => {
+    const symAsset = resolved.symbols[`__mod:${m.id}`] ?? resolved.symbols[m.def.kicadLibId];
+    if (!symAsset) {
+      throw new Error(`Strict invariant violated: missing resolved symbol for module "${m.dslName}" (${m.def.kicadLibId}).`);
+    }
+    ensureLibSymbol(symAsset);
+    const circuit = resolved.resolvedModules?.[m.id];
+    const fpMatch = layout.footprints.find((f) => f.id === m.id);
+    const refDes = normalizeRefDes(fpMatch?.refDes ?? '', `U${idx + 1}`);
+    const bbox: RealBBox = symAsset.bbox ?? { minX: -12.7, minY: -12.7, maxX: 12.7, maxY: 12.7 };
+    const icLeftExt = Math.max(5.08, -bbox.minX);
+    const icRightExt = Math.max(5.08, bbox.maxX);
+    const icTopExt = Math.max(5.08, bbox.maxY);
+    const icBotExt = Math.max(5.08, -bbox.minY);
+
+    // Pre-assign unique refDes to every support part inside this module
+    const supportWithRef = (circuit?.supportParts ?? []).map((sp) => ({
+      sp,
+      refDes: nextRef(sp.refPrefix),
+    }));
+
+    const byGroup = (g: ResolvedSupportPartAsset['group']) => supportWithRef.filter((x) => x.sp.group === g);
+    const crystals = byGroup('crystal');
+    const cfgLeft = byGroup('config_left');
+    const cfgRight = byGroup('config_right');
+    const terms = byGroup('termination');
+    const decaps = byGroup('decoupling');
+    const connectors = byGroup('connector');
+    const pwrIn = byGroup('power_in');
+    const pwrOut = byGroup('power_out');
+
+    // Compute internal strip widths & heights (generous margins for labels & frame title)
+    const padX = 7.62;
+    const headerH = 12.7;
+    const footerH = circuit?.engineeringNote ? 10.16 : 5.08;
+    const icStubMarginX = 20.32;
+    const icStubMarginTop = 12.7;
+    const icStubMarginBot = 12.7;
+
+    const hasLeftStrip = crystals.length > 0 || cfgLeft.length > 0 || pwrIn.length > 0;
+    const hasRightStrip = cfgRight.length > 0 || terms.length > 0 || connectors.length > 0 || pwrOut.length > 0;
+
+    // Left strip width (extra room for left-facing labels like HSE_IN_8MHZ / VIN_RAW inside frame)
+    let leftStripW = 0;
+    if (pwrIn.length > 0) leftStripW = Math.max(leftStripW, 63.5);
+    if (crystals.length > 0) leftStripW = Math.max(leftStripW, 53.34);
+    if (cfgLeft.length > 0) {
+      const cols = Math.min(2, cfgLeft.length);
+      leftStripW = Math.max(leftStripW, cols * 22.86 + 12.7);
+    }
+
+    // Right strip width
+    let rightStripW = 0;
+    if (connectors.length > 0) rightStripW = Math.max(rightStripW, 38.1);
+    if (terms.length > 0) {
+      const tCols = Math.min(2, terms.length);
+      rightStripW = Math.max(rightStripW, tCols * 22.86 + 10.16);
+    }
+    if (cfgRight.length > 0) rightStripW = Math.max(rightStripW, Math.max(2, cfgRight.length) * 15.24 + 12.7);
+    if (pwrOut.length > 0) rightStripW = Math.max(rightStripW, 35.56);
+
+    const icZoneW = icLeftExt + icRightExt + icStubMarginX * 2;
+    const decapZoneW = decaps.length > 0 ? decaps.length * 15.24 + 25.4 : 0;
+
+    const innerW = Math.max(
+      leftStripW + (hasLeftStrip ? 5.08 : 0) + icZoneW + (hasRightStrip ? 5.08 : 0) + rightStripW,
+      decapZoneW,
+      96.52
+    );
+
+    const icZoneH = icTopExt + icBotExt + icStubMarginTop + icStubMarginBot;
+    let leftStripH = 0;
+    if (crystals.length > 0) leftStripH += 33.02;
+    if (cfgLeft.length > 0) leftStripH += Math.ceil(cfgLeft.length / 2) * 20.32 + 5.08;
+    if (pwrIn.length > 0) leftStripH = Math.max(leftStripH, 55.88);
+
+    let rightStripH = 0;
+    if (connectors.length > 0) rightStripH += 38.1;
+    if (terms.length > 0) rightStripH += Math.ceil(terms.length / 2) * 20.32 + 5.08;
+    if (cfgRight.length > 0) rightStripH += 27.94;
+    if (pwrOut.length > 0) rightStripH = Math.max(rightStripH, 35.56);
+
+    const decapStripH = decaps.length > 0 ? 27.94 : 0;
+    const mainBodyH = Math.max(icZoneH, leftStripH, rightStripH);
+    const totalW = snap254(innerW + padX * 2);
+    const totalH = snap254(headerH + mainBodyH + (decapStripH > 0 ? decapStripH + 5.08 : 0) + footerH);
+
+    const draw = (ox: number, oy: number) => {
+      // 1. Dashed module frame + header + honest engineering note
+      addFrameRect(ox, oy, ox + totalW, oy + totalH);
+      addText(circuit?.frameTitle ?? m.def.title, ox + 3.81, oy + 2.54, 1.8, true, 'left top');
+      addText(circuit?.frameSubtitle ?? m.def.subtitle, ox + 3.81, oy + 6.35, 1.0, false, 'left top');
+      if (circuit?.engineeringNote) {
+        addText(circuit.engineeringNote, ox + 3.81, oy + totalH - 4.5, 0.85, false, 'left bottom');
+      }
+
+      const bodyTopY = oy + headerH;
+      const icCenterX = snap254(
+        ox + padX + leftStripW + (hasLeftStrip ? 5.08 : 0) + icStubMarginX + icLeftExt
+      );
+      const icCenterY = snap254(bodyTopY + icStubMarginTop + icTopExt);
+
+      // 2. Place main IC symbol
+      emitSymbolInstance(
+        m.def.kicadLibId,
+        icCenterX,
+        icCenterY,
+        refDes,
+        m.def.kicadValue,
+        m.def.kicadFootprint,
+        { x: icCenterX - icLeftExt, y: icCenterY - icTopExt - 2.54, justify: 'left' },
+        { x: icCenterX - icLeftExt, y: icCenterY + icBotExt + 2.54, justify: 'left' },
+        0
+      );
+
+      // 3. Merge DSL-connected ports + extra IC power/config pins (never leave critical pins floating!)
+      const pinNetEntries = new Map<string, { pin: ResolvedSymbolPin; net: string }>();
+      for (const port of m.def.ports) {
+        const net = nets.find((nt) => nt.nodes.some((nd) => nd.moduleId === m.id && nd.portId === port.id));
+        const realPin = symAsset.portPinMap[port.id];
+        if (net && realPin) {
+          pinNetEntries.set(realPin.number, { pin: realPin, net: net.name });
+        }
+      }
+      if (circuit) {
+        for (const ep of circuit.extraIcPins) {
+          // Do not overwrite an active DSL signal net on the same pin
+          if (!pinNetEntries.has(ep.pin.number)) {
+            pinNetEntries.set(ep.pin.number, { pin: ep.pin, net: ep.net });
+          }
+        }
+      }
+
+      // Deduplicate stacked pins sharing identical tip coordinates
+      interface PinTip {
+        x: number;
+        y: number;
+        angle: number;
+        net: string;
+        side: 'top' | 'bottom' | 'left' | 'right';
+      }
+      const uniqueTips = new Map<string, PinTip>();
+      for (const entry of pinNetEntries.values()) {
+        const pt = pinToSheet(icCenterX, icCenterY, entry.pin, 0);
+        const key = `${fmt(pt.x)},${fmt(pt.y)}`;
+        if (uniqueTips.has(key)) continue;
+        const a = Math.round(pt.angle) % 360;
+        const side: PinTip['side'] =
+          a === 270 ? 'top' : a === 90 ? 'bottom' : a === 0 ? 'left' : 'right';
+        uniqueTips.set(key, { x: pt.x, y: pt.y, angle: a, net: entry.net, side });
+      }
+
+      // Group same-net pins on top/bottom/left/right into crisp shared bus rails with junction dots
+      const bySideNet = new Map<string, PinTip[]>();
+      for (const tip of uniqueTips.values()) {
+        const gk = `${tip.side}:${tip.net}`;
+        if (!bySideNet.has(gk)) bySideNet.set(gk, []);
+        bySideNet.get(gk)!.push(tip);
+      }
+
+      for (const tips of bySideNet.values()) {
+        const side = tips[0].side;
+        const net = tips[0].net;
+
+        if (side === 'top' || side === 'bottom') {
+          const dir = side === 'top' ? -1 : 1;
+          const railY = snap127(tips[0].y + dir * 3.81);
+          const xs = tips.map((t) => t.x).sort((a, b) => a - b);
+          const minX = xs[0];
+          const maxX = xs[xs.length - 1];
+          const lblX = maxX + 3.81;
+
+          for (const t of tips) {
+            addWire(t.x, t.y, t.x, railY);
+          }
+          addWire(minX, railY, lblX, railY);
+          if (tips.length >= 2) {
+            for (const xj of xs) {
+              if (xj > minX + 0.05 && xj < maxX - 0.05) addJunction(xj, railY);
+            }
+            addJunction(maxX, railY);
+          }
+          addGlobalLabel(net, lblX, railY, 'right', 0.8);
+        } else if (tips.length >= 2 && (net === 'VDD_3V3' || net === 'GND' || net === 'RS485_DE_RE' || net === '+5V')) {
+          const dir = side === 'left' ? -1 : 1;
+          const barX = snap127(tips[0].x + dir * 3.81);
+          const ys = tips.map((t) => t.y).sort((a, b) => a - b);
+          const minY = ys[0];
+          const maxY = ys[ys.length - 1];
+          const midY = snap127((minY + maxY) / 2);
+          const lblX = barX + dir * 2.54;
+
+          for (const t of tips) {
+            addWire(t.x, t.y, barX, t.y);
+          }
+          addWire(barX, minY, barX, maxY);
+          for (const yj of ys) {
+            if (yj > minY + 0.05 && yj < maxY - 0.05) addJunction(barX, yj);
+          }
+          addWire(barX, midY, lblX, midY);
+          if (Math.abs(midY - minY) > 0.05 && Math.abs(midY - maxY) > 0.05) {
+            addJunction(barX, midY);
+          }
+          addGlobalLabel(net, lblX, midY, side, 0.8);
+        } else {
+          const dir = side === 'left' ? -1 : 1;
+          for (const t of tips) {
+            const endX = t.x + dir * 5.08;
+            addWire(t.x, t.y, endX, t.y);
+            addGlobalLabel(net, endX, t.y, side, 0.8);
+          }
+        }
+      }
+
+      // 4. Left sub-strip: Power Entry OR Crystal + Left Config passives
+      let leftCursorY = bodyTopY + 5.08;
+      const leftBaseX = snap254(ox + padX + 5.08);
+
+      if (pwrIn.length > 0) {
+        const jPwr = pwrIn.find((x) => x.sp.refPrefix === 'J');
+        const dRpp = pwrIn.find((x) => x.sp.refPrefix === 'D');
+        const inCaps = pwrIn.filter((x) => x.sp.refPrefix === 'C');
+
+        if (jPwr) {
+          placeSupportPart(jPwr.sp, snap254(leftBaseX + 17.78), snap254(bodyTopY + 15.24), jPwr.refDes);
+        }
+        if (dRpp) {
+          placeSupportPart(dRpp.sp, snap254(leftBaseX + 43.18), snap254(bodyTopY + 12.7), dRpp.refDes);
+        }
+        if (inCaps.length > 0) {
+          placeRailBank(inCaps, snap254(leftBaseX + 17.78), snap254(bodyTopY + 38.1), 15.24, {
+            tieTopNet: 'VIN_5V',
+            tieBottomNet: 'GND',
+            topLabelAt: 'right',
+            botLabelAt: 'right',
+          });
+        }
+      }
+
+      if (crystals.length > 0) {
+        const yPart = crystals.find((x) => x.sp.refPrefix === 'Y');
+        const loadCaps = crystals.filter((x) => x.sp.refPrefix === 'C');
+        const xtalX = snap254(leftBaseX + 25.4);
+        const xtalY = snap254(leftCursorY + 7.62);
+
+        if (yPart && loadCaps.length >= 2) {
+          ensureLibSymbol(yPart.sp.symbol);
+          emitSymbolInstance(
+            yPart.sp.kicadLibId,
+            xtalX,
+            xtalY,
+            yPart.refDes,
+            yPart.sp.value,
+            yPart.sp.kicadFootprint,
+            { x: xtalX, y: xtalY - 5.08 },
+            { x: xtalX, y: xtalY - 2.79 }
+          );
+          const p1 = pinToSheet(xtalX, xtalY, yPart.sp.pinBindings[0].pin, 0);
+          const p2 = pinToSheet(xtalX, xtalY, yPart.sp.pinBindings[1].pin, 0);
+          const net1 = yPart.sp.pinBindings[0].net;
+          const net2 = yPart.sp.pinBindings[1].net;
+
+          // Load caps directly beneath crystal pins sharing bottom GND rail!
+          const capY = snap254(xtalY + 12.7);
+          const c1x = snap254(p1.x - 2.54);
+          const c2x = snap254(p2.x + 2.54);
+          placeSupportPart(loadCaps[0].sp, c1x, capY, loadCaps[0].refDes, new Set(['1:' + net1, '2:GND']));
+          placeSupportPart(loadCaps[1].sp, c2x, capY, loadCaps[1].refDes, new Set(['1:' + net2, '2:GND']));
+
+          const c1Top = pinToSheet(c1x, capY, loadCaps[0].sp.pinBindings[0].pin, 0);
+          const c1Bot = pinToSheet(c1x, capY, loadCaps[0].sp.pinBindings[1].pin, 0);
+          const c2Top = pinToSheet(c2x, capY, loadCaps[1].sp.pinBindings[0].pin, 0);
+          const c2Bot = pinToSheet(c2x, capY, loadCaps[1].sp.pinBindings[1].pin, 0);
+
+          // Left crystal node wire -> cap1 top -> label
+          addWire(p1.x, p1.y, c1x, p1.y);
+          addWire(c1x, p1.y, c1x, c1Top.y);
+          addWire(c1x, p1.y, c1x - 2.54, p1.y);
+          addJunction(c1x, p1.y);
+          addGlobalLabel(net1, c1x - 2.54, p1.y, 'left', 0.78);
+
+          // Right crystal node wire -> cap2 top -> label
+          addWire(p2.x, p2.y, c2x, p2.y);
+          addWire(c2x, p2.y, c2x, c2Top.y);
+          addWire(c2x, p2.y, c2x + 2.54, p2.y);
+          addJunction(c2x, p2.y);
+          addGlobalLabel(net2, c2x + 2.54, p2.y, 'right', 0.78);
+
+          // Common GND rail beneath both load caps
+          const gndY = snap127(Math.max(c1Bot.y, c2Bot.y) + 2.54);
+          addWire(c1x, c1Bot.y, c1x, gndY);
+          addWire(c2x, c2Bot.y, c2x, gndY);
+          addWire(c1x, gndY, c2x + 2.54, gndY);
+          addJunction(c2x, gndY);
+          addGlobalLabel('GND', c2x + 2.54, gndY, 'right', 0.78);
+        } else if (yPart) {
+          placeSupportPart(yPart.sp, xtalX, xtalY, yPart.refDes);
+        }
+        leftCursorY += 33.02;
+      }
+
+      if (cfgLeft.length > 0) {
+        cfgLeft.forEach((item, i) => {
+          const col = i % 2;
+          const row = Math.floor(i / 2);
+          const px = snap254(leftBaseX + 7.62 + col * 22.86);
+          const py = snap254(leftCursorY + 7.62 + row * 20.32);
+          placeSupportPart(item.sp, px, py, item.refDes);
+        });
+      }
+
+      // 5. Right sub-strip: Connectors, Terminations, Right Config pull-ups, Power Out caps
+      const rightBaseX = snap254(icCenterX + icRightExt + icStubMarginX + 5.08);
+      let rightCursorY = bodyTopY + 5.08;
+
+      if (pwrOut.length > 0) {
+        placeRailBank(pwrOut, snap254(rightBaseX + 7.62), snap254(bodyTopY + 17.78), 15.24, {
+          tieTopNet: 'VDD_3V3',
+          tieBottomNet: 'GND',
+          topLabelAt: 'right',
+          botLabelAt: 'right',
+        });
+      }
+
+      if (cfgRight.length > 0) {
+        placeRailBank(cfgRight, snap254(rightBaseX + 7.62), snap254(rightCursorY + 12.7), 15.24, {
+          tieTopNet: 'VDD_3V3',
+          topLabelAt: 'right',
+        });
+        rightCursorY += 27.94;
+      }
+
+      if (terms.length > 0) {
+        const tCols = Math.min(2, terms.length);
+        terms.forEach((item, i) => {
+          const col = i % tCols;
+          const row = Math.floor(i / tCols);
+          const px = snap254(rightBaseX + 7.62 + col * 22.86);
+          const py = snap254(rightCursorY + 7.62 + row * 20.32);
+          placeSupportPart(item.sp, px, py, item.refDes);
+        });
+        rightCursorY += Math.ceil(terms.length / tCols) * 20.32 + 5.08;
+      }
+
+      if (connectors.length > 0) {
+        connectors.forEach((item, i) => {
+          const px = snap254(rightBaseX + 20.32);
+          const py = snap254(rightCursorY + 15.24 + i * 38.1);
+          placeSupportPart(item.sp, px, py, item.refDes);
+        });
+      }
+
+      // 6. Bottom decoupling capacitor bank with continuous top/bottom rails
+      if (decaps.length > 0) {
+        const decapY = snap254(bodyTopY + mainBodyH + 15.24);
+        const vddDecaps = decaps.filter(
+          (x) =>
+            x.sp.pinBindings.some((b) => b.net === 'VDD_3V3' || b.net === '+5V') &&
+            x.sp.pinBindings.some((b) => b.net === 'GND')
+        );
+        const otherDecaps = decaps.filter((x) => !vddDecaps.includes(x));
+        const bankX = snap254(ox + padX + 12.7);
+        if (vddDecaps.length > 0) {
+          const railNet = vddDecaps[0].sp.pinBindings.find((b) => b.net === 'VDD_3V3' || b.net === '+5V')?.net ?? 'VDD_3V3';
+          placeRailBank(vddDecaps, bankX, decapY, 15.24, {
+            tieTopNet: railNet,
+            tieBottomNet: 'GND',
+            topLabelAt: 'right',
+            botLabelAt: 'right',
+          });
+        }
+        otherDecaps.forEach((item, i) => {
+          const px = snap254(bankX + (vddDecaps.length + i) * 15.24 + 5.08);
+          placeSupportPart(item.sp, px, decapY, item.refDes);
+        });
+      }
+    };
+
+    return { mod: m, symAsset, refDes, circuit, w: totalW, h: totalH, draw };
+  });
+
+  // Pack framed modules cleanly across 2 balanced rows on A3 (or A2 if larger)
+  const frameGap = 10.16;
+  const pageMargin = 10.16;
+  const row0Count = blueprints.length <= 2 ? blueprints.length : Math.min(2, Math.ceil(blueprints.length / 2));
+  const row0 = blueprints.slice(0, row0Count);
+  const row1 = blueprints.slice(row0Count);
+  const rows = [row0, row1].filter((r) => r.length > 0);
+
+  let maxSheetX = 0;
+  let maxSheetY = 0;
+  let cursorRowY = pageMargin;
+
+  for (const r of rows) {
+    let cursorColX = pageMargin;
+    let rowMaxH = 0;
+    for (const bp of r) {
+      bp.draw(cursorColX, cursorRowY);
+      cursorColX += bp.w + frameGap;
+      if (bp.h > rowMaxH) rowMaxH = bp.h;
+    }
+    if (cursorColX - frameGap > maxSheetX) maxSheetX = cursorColX - frameGap;
+    cursorRowY += rowMaxH + frameGap;
+  }
+  maxSheetY = cursorRowY - frameGap;
+
+  // Choose A3 (420x297mm) when everything fits neatly outside title block, else upgrade to A2 (594x420mm)
+  const fitsA3 = maxSheetX <= 406 && maxSheetY <= 262;
+  const paperSize = fitsA3 ? 'A3' : 'A2';
 
   const shortHeadersComment =
     strippedHeaders.length > 0
-      ? `Stripped ${strippedHeaders.length} breakout header(s) (monolithic)`
-      : 'Monolithic schematic (no breakout headers)';
+      ? `Expanded ${orderedModules.length} modular sub-circuits (passives, crystals, connectors)`
+      : 'Modular KiCad schematic (real KiCad libs)';
 
   const schContent = `(kicad_sch (version 20250114) (generator "pcb-creator-studio-ir") (generator_version "${genVer}")
   (uuid "8a12d9e0-4c0b-4f19-a6d2-10f0a4b88d01")
@@ -531,13 +960,15 @@ export function generateStrictKiCadArtifacts(
   (title_block
     (title "${board.className}")
     (date "${new Date().toISOString().slice(0, 10)}")
-    (rev "1.0")
-    (comment 1 "Compiled from ${slug}.py (real KiCad libs)")
+    (rev "2.0")
+    (comment 1 "Compiled from ${slug}.py (real KiCad libs, modular sub-circuits)")
     (comment 2 "${shortHeadersComment}")
   )
   (lib_symbols
 ${libSymbolEntries.join('\n')}
   )
+${schGraphics.join('\n')}
+${schTexts.join('\n')}
 ${placedSymbols.join('\n')}
 ${schWires.join('\n')}
 ${schJunctions.join('\n')}

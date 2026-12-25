@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { MODULE_CIRCUITS } from '../shared/moduleCircuits.ts';
 import type { CompiledIR, KiCadValidationIssue, PortDef } from '../shared/types.ts';
 import type {
   ResolvedFootprintAsset,
   ResolvedKiCadAssets,
+  ResolvedModuleCircuitAsset,
+  ResolvedSupportPartAsset,
   ResolvedSymbolAsset,
   ResolvedSymbolPin,
 } from '../shared/kicadExporter.ts';
@@ -556,6 +559,11 @@ export function resolveKiCadAssets(
   }
 
   const symFileCache = new Map<string, Map<string, string>>();
+  const rawSymAssetCache = new Map<string, { asset: Omit<ResolvedSymbolAsset, 'portPinMap'>; chain: string[] }>();
+  const rawFpAssetCache = new Map<string, ResolvedFootprintAsset>();
+  const resolvedModules: Record<string, ResolvedModuleCircuitAsset> = {};
+
+  const normPinName = (s: string) => s.replace(/~\{|\}/g, '').replace(/[^a-zA-Z0-9+_-]/g, '').toLowerCase();
 
   const loadLibFile = (libName: string): Map<string, string> | null => {
     if (symFileCache.has(libName)) return symFileCache.get(libName)!;
@@ -564,6 +572,160 @@ export function resolveKiCadAssets(
     const parsed = extractLibrarySymbols(fs.readFileSync(full, 'utf8'));
     symFileCache.set(libName, parsed);
     return parsed;
+  };
+
+  /**
+   * Strictly resolves a single symbol ("Lib:Symbol") from real on-disk `.kicad_sym`,
+   * flattening multi-level `(extends "PARENT")` chains cleanly without fabricating graphics.
+   */
+  const tryResolveSymbol = (
+    libId: string
+  ):
+    | { ok: true; asset: Omit<ResolvedSymbolAsset, 'portPinMap'>; chain: string[] }
+    | { ok: false; code: string; target: string; message: string; hint?: string } => {
+    const cached = rawSymAssetCache.get(libId);
+    if (cached) return { ok: true, asset: cached.asset, chain: cached.chain };
+
+    const symParts = libId.split(':');
+    if (symParts.length !== 2 || !symParts[0] || !symParts[1]) {
+      return {
+        ok: false,
+        code: 'KICAD_INVALID_LIB_ID',
+        target: libId,
+        message: `Invalid KiCad symbol ID "${libId}". Expected "Library:Symbol".`,
+      };
+    }
+    const [libName, symName] = symParts;
+    const libMap = loadLibFile(libName);
+    if (!libMap) {
+      return {
+        ok: false,
+        code: 'KICAD_SYM_LIB_MISSING',
+        target: `${libName}.kicad_sym`,
+        message: `Symbol library "${libName}.kicad_sym" does not exist in ${dirs.symbolDir}.`,
+      };
+    }
+    const rawSym = libMap.get(symName);
+    if (!rawSym) {
+      const suggestions = findCloseMatches(symName, Array.from(libMap.keys()));
+      return {
+        ok: false,
+        code: 'KICAD_SYMBOL_NOT_FOUND',
+        target: libId,
+        message: `Symbol "${symName}" was NOT found in real library "${libName}.kicad_sym".`,
+        hint:
+          suggestions.length > 0
+            ? `Closest real symbols in ${libName}: ${suggestions.join(', ')}`
+            : `No similar symbol found in ${libName}.kicad_sym.`,
+      };
+    }
+
+    let baseName = symName;
+    let baseRaw = rawSym;
+    const chain: string[] = [symName];
+    const visited = new Set<string>([symName]);
+
+    while (true) {
+      const extMatch = baseRaw.match(/\(\s*extends\s+"([^"]+)"\s*\)/);
+      if (!extMatch) break;
+      const parentName = extMatch[1];
+      if (visited.has(parentName) || chain.length >= 16) {
+        return {
+          ok: false,
+          code: 'KICAD_SYMBOL_PARENT_MISSING',
+          target: `${libName}:${parentName}`,
+          message: `Symbol "${libId}" has a cyclic or overly deep extends chain: ${[...chain, parentName].join(' -> ')}.`,
+        };
+      }
+      const parentRaw = libMap.get(parentName);
+      if (!parentRaw) {
+        return {
+          ok: false,
+          code: 'KICAD_SYMBOL_PARENT_MISSING',
+          target: `${libName}:${parentName}`,
+          message: `Symbol "${libId}" extends "${parentName}" (chain: ${[...chain, parentName].join(' -> ')}), which was NOT found in "${libName}.kicad_sym".`,
+        };
+      }
+      visited.add(parentName);
+      chain.push(parentName);
+      baseName = parentName;
+      baseRaw = parentRaw;
+    }
+
+    let effectiveRaw = baseRaw.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
+    if (baseName !== symName) {
+      const subUnitRe = new RegExp(`(\\(\\s*symbol\\s+")${escapeRegExp(baseName)}(_\\d+_\\d+")`, 'g');
+      effectiveRaw = effectiveRaw.replace(subUnitRe, `$1${symName}$2`);
+      effectiveRaw = applyChildSymbolProperties(effectiveRaw, rawSym);
+    }
+    const pins = parsePinsFromRawSymbol(baseRaw);
+    const bbox = parseSymbolBBox(baseRaw, pins);
+    const asset = { libId, rawSexpr: effectiveRaw, pins, bbox };
+    rawSymAssetCache.set(libId, { asset, chain });
+    return { ok: true, asset, chain };
+  };
+
+  /**
+   * Strictly resolves a single footprint ("PrettyLib:Footprint") from real on-disk `.kicad_mod`.
+   */
+  const tryResolveFootprint = (
+    fpId: string
+  ):
+    | { ok: true; asset: ResolvedFootprintAsset }
+    | { ok: false; code: string; target: string; message: string; hint?: string } => {
+    const cached = rawFpAssetCache.get(fpId);
+    if (cached) return { ok: true, asset: cached };
+
+    const fpParts = fpId.split(':');
+    if (fpParts.length !== 2 || !fpParts[0] || !fpParts[1]) {
+      return {
+        ok: false,
+        code: 'KICAD_INVALID_FOOTPRINT_ID',
+        target: fpId,
+        message: `Invalid KiCad footprint ID "${fpId}". Expected "Library:Footprint".`,
+      };
+    }
+    const [fpLib, fpName] = fpParts;
+    const prettyDir = path.join(dirs.footprintDir!, `${fpLib}.pretty`);
+    if (!fs.existsSync(prettyDir) || !fs.statSync(prettyDir).isDirectory()) {
+      return {
+        ok: false,
+        code: 'KICAD_FP_LIB_MISSING',
+        target: `${fpLib}.pretty`,
+        message: `Footprint library "${fpLib}.pretty" does not exist in ${dirs.footprintDir}.`,
+      };
+    }
+    const modFile = path.join(prettyDir, `${fpName}.kicad_mod`);
+    if (!fs.existsSync(modFile)) {
+      const allMods = fs
+        .readdirSync(prettyDir)
+        .filter((f) => f.endsWith('.kicad_mod'))
+        .map((f) => f.replace(/\.kicad_mod$/, ''));
+      const suggestions = findCloseMatches(fpName, allMods);
+      return {
+        ok: false,
+        code: 'KICAD_FOOTPRINT_NOT_FOUND',
+        target: fpId,
+        message: `Footprint "${fpName}.kicad_mod" was NOT found in real library "${fpLib}.pretty".`,
+        hint:
+          suggestions.length > 0
+            ? `Closest real footprints in ${fpLib}: ${suggestions.join(', ')}`
+            : `No similar footprint found in ${fpLib}.pretty.`,
+      };
+    }
+    const rawMod = fs.readFileSync(modFile, 'utf8');
+    const padNumbers = parsePadNumbersFromFootprint(rawMod);
+    const realPads = parseRealPadsFromFootprint(rawMod);
+    const courtyard = parseFootprintCourtyard(rawMod, realPads);
+    const asset: ResolvedFootprintAsset = {
+      footprintId: fpId,
+      rawMod,
+      padNumbers,
+      realPads,
+      courtyard,
+    };
+    rawFpAssetCache.set(fpId, asset);
+    return { ok: true, asset };
   };
 
   for (const mod of compiled.modules) {
@@ -844,12 +1006,188 @@ export function resolveKiCadAssets(
     }
   }
 
+  // --- 3. Strictly resolve real modular sub-circuits (passives, crystals, headers, MagJack, terminals) ---
+  for (const mod of compiled.modules) {
+    const circuit = MODULE_CIRCUITS[mod.typeKey];
+    if (!circuit) continue;
+    const icSymAsset = symbols[`__mod:${mod.id}`];
+
+    // Bind extra IC power/config pins strictly to real symbol pins
+    const extraIcPins: Array<{ pin: ResolvedSymbolPin; net: string }> = [];
+    const seenExtraPinNums = new Set<string>();
+    if (icSymAsset) {
+      for (const eb of circuit.extraIcPinNets) {
+        const targetNums = new Set(eb.pinNumbers ?? []);
+        const targetNames = new Set((eb.pinNames ?? []).map(normPinName));
+        for (const p of icSymAsset.pins) {
+          if (seenExtraPinNums.has(p.number)) continue;
+          const byNum = targetNums.has(p.number);
+          const byName = targetNames.size > 0 && targetNames.has(normPinName(p.name));
+          if (byNum || byName) {
+            // If pinNumbers were explicitly specified alongside pinNames, prefer exact number match
+            // or exact name match when name is distinct (prevents accidentally tying wrong GPIO).
+            if (byNum || (targetNames.has(normPinName(p.name)) && (!eb.pinNumbers || p.name !== ''))) {
+              seenExtraPinNums.add(p.number);
+              extraIcPins.push({ pin: p, net: eb.net });
+            }
+          }
+        }
+      }
+    }
+
+    const supportParts: ResolvedSupportPartAsset[] = [];
+
+    for (const sp of circuit.supportParts) {
+      const candidates =
+        sp.candidates && sp.candidates.length > 0
+          ? sp.candidates
+          : [{ kicadLibId: sp.kicadLibId, kicadFootprint: sp.kicadFootprint, value: sp.value }];
+
+      let chosen: ResolvedSupportPartAsset | null = null;
+      let lastErr: KiCadValidationIssue | null = null;
+
+      for (const cand of candidates) {
+        const sr = tryResolveSymbol(cand.kicadLibId);
+        if (!sr.ok) {
+          lastErr = {
+            code: sr.code,
+            severity: 'error',
+            module: `${mod.dslName}.${sp.key}`,
+            target: sr.target,
+            message: `Support part "${mod.dslName}.${sp.key}" (${sp.value}): ${sr.message}`,
+            hint: sr.hint,
+          };
+          continue;
+        }
+        const fr = tryResolveFootprint(cand.kicadFootprint);
+        if (!fr.ok) {
+          lastErr = {
+            code: fr.code,
+            severity: 'error',
+            module: `${mod.dslName}.${sp.key}`,
+            target: fr.target,
+            message: `Support part "${mod.dslName}.${sp.key}" (${sp.value}): ${fr.message}`,
+            hint: fr.hint,
+          };
+          continue;
+        }
+
+        const pinBindings: Array<{ pin: ResolvedSymbolPin; net: string }> = [];
+        const boundPinNums = new Set<string>();
+        const missingPinLabels: string[] = [];
+
+        for (const pb of sp.pinNets) {
+          if (pb.pin !== undefined) {
+            const found = sr.asset.pins.find((p) => p.number === pb.pin);
+            if (found && !boundPinNums.has(found.number)) {
+              boundPinNums.add(found.number);
+              pinBindings.push({ pin: found, net: pb.net });
+            } else if (!found) {
+              missingPinLabels.push(`pin #${pb.pin} (${pb.net})`);
+            }
+          } else if (pb.pinNames && pb.pinNames.length > 0) {
+            const wantNames = new Set(pb.pinNames.map(normPinName));
+            const matches = sr.asset.pins.filter(
+              (p) => wantNames.has(normPinName(p.name)) && !boundPinNums.has(p.number)
+            );
+            for (const m of matches) {
+              boundPinNums.add(m.number);
+              pinBindings.push({ pin: m, net: pb.net });
+            }
+            // Note: optional shield/chsgnd aliases may not all exist simultaneously on every MagJack symbol.
+            const isOptionalShield = pb.pinNames.every((nm) =>
+              ['gnd', 'shield', 'chsgnd'].includes(normPinName(nm))
+            );
+            if (matches.length === 0 && !isOptionalShield) {
+              missingPinLabels.push(`${pb.pinNames.join('/')} (${pb.net})`);
+            }
+          }
+        }
+
+        if (missingPinLabels.length > 0) {
+          const sample = sr.asset.pins
+            .slice(0, 12)
+            .map((p) => `${p.number}:${p.name || 'unnamed'}`)
+            .join(', ');
+          lastErr = {
+            code: 'KICAD_PIN_INCOMPATIBLE',
+            severity: 'error',
+            module: `${mod.dslName}.${sp.key}`,
+            target: cand.kicadLibId,
+            message: `Support part "${mod.dslName}.${sp.key}" cannot match pin(s) [${missingPinLabels.join(', ')}] in real symbol "${cand.kicadLibId}".`,
+            hint: `Real symbol pins: ${sample}${sr.asset.pins.length > 12 ? ', ...' : ''}.`,
+          };
+          continue;
+        }
+
+        // Verify matched pins correspond to real pads in the resolved footprint
+        const missingPads = pinBindings
+          .filter((b) => !fr.asset.padNumbers.includes(b.pin.number))
+          .map((b) => `${b.pin.name || b.pin.number} -> pad "${b.pin.number}"`);
+
+        if (missingPads.length > 0) {
+          lastErr = {
+            code: 'KICAD_PAD_MISMATCH',
+            severity: 'error',
+            module: `${mod.dslName}.${sp.key}`,
+            target: cand.kicadFootprint,
+            message: `Support part footprint "${cand.kicadFootprint}" is missing pad(s) required by "${cand.kicadLibId}": [${missingPads.join(', ')}].`,
+            hint: `Real footprint pads: [${fr.asset.padNumbers.slice(0, 16).join(', ')}${fr.asset.padNumbers.length > 16 ? ', ...' : ''}].`,
+          };
+          continue;
+        }
+
+        // Cache into global symbols/footprints maps too
+        const resolvedSym: ResolvedSymbolAsset = {
+          libId: sr.asset.libId,
+          rawSexpr: sr.asset.rawSexpr,
+          pins: sr.asset.pins,
+          portPinMap: {},
+          bbox: sr.asset.bbox,
+        };
+        if (!symbols[cand.kicadLibId]) symbols[cand.kicadLibId] = resolvedSym;
+        if (!footprints[cand.kicadFootprint]) footprints[cand.kicadFootprint] = fr.asset;
+
+        chosen = {
+          key: sp.key,
+          refPrefix: sp.refPrefix,
+          value: cand.value ?? sp.value,
+          kicadLibId: cand.kicadLibId,
+          kicadFootprint: cand.kicadFootprint,
+          group: sp.group,
+          note: sp.note,
+          rotationDeg: sp.rotationDeg,
+          symbol: resolvedSym,
+          footprint: fr.asset,
+          pinBindings,
+        };
+        break;
+      }
+
+      if (chosen) {
+        supportParts.push(chosen);
+      } else if (lastErr) {
+        errors.push(lastErr);
+      }
+    }
+
+    resolvedModules[mod.id] = {
+      moduleId: mod.id,
+      frameTitle: circuit.frameTitle,
+      frameSubtitle: circuit.frameSubtitle,
+      engineeringNote: circuit.engineeringNote,
+      extraIcPins,
+      supportParts,
+    };
+  }
+
   return {
     ok: errors.length === 0,
     symbolDir: dirs.symbolDir,
     footprintDir: dirs.footprintDir,
     symbols,
     footprints,
+    resolvedModules,
     errors,
   };
 }
