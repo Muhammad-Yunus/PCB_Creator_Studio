@@ -275,6 +275,172 @@ function parsePadNumbersFromFootprint(rawMod: string): string[] {
 }
 
 /**
+ * Parses full real pad geometry `(number, x, y, w, h, angle, drill, type)` from `.kicad_mod`.
+ */
+function parseRealPadsFromFootprint(rawMod: string): Array<{
+  number: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  angle: number;
+  drill: number;
+  type: 'smd' | 'thru_hole' | 'np_thru_hole' | 'connect';
+}> {
+  const result: Array<{
+    number: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    angle: number;
+    drill: number;
+    type: 'smd' | 'thru_hole' | 'np_thru_hole' | 'connect';
+  }> = [];
+
+  for (const seg of findSexprBlocks(rawMod, 'pad')) {
+    const hm = seg.match(/^\(\s*pad\s+(?:"([^"]*)"|([^\s)]+))\s+(smd|thru_hole|np_thru_hole|connect)/);
+    if (!hm) continue;
+    const number = hm[1] ?? hm[2] ?? '';
+    const type = hm[3] as 'smd' | 'thru_hole' | 'np_thru_hole' | 'connect';
+    const atM = seg.match(/\(\s*at\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?\s*\)/);
+    const szM = seg.match(/\(\s*size\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/);
+    const drM = seg.match(/\(\s*drill\s+(?:oval\s+)?(-?\d+(?:\.\d+)?)/);
+    if (!atM || !szM) continue;
+    const angle = atM[3] !== undefined ? Number(atM[3]) : 0;
+    const rawW = Number(szM[1]);
+    const rawH = Number(szM[2]);
+    // Compute effective axis-aligned pad size when rotated inside the footprint (e.g. LGA-8 90°)
+    const rad = (angle * Math.PI) / 180;
+    const c = Math.abs(Math.cos(rad));
+    const s = Math.abs(Math.sin(rad));
+    result.push({
+      number,
+      x: Number(atM[1]),
+      y: Number(atM[2]),
+      w: Number((rawW * c + rawH * s).toFixed(4)),
+      h: Number((rawW * s + rawH * c).toFixed(4)),
+      angle,
+      drill: drM ? Number(drM[1]) : 0,
+      type,
+    });
+  }
+  return result;
+}
+
+/**
+ * Extracts exact courtyard bounding box from `F.CrtYd` items inside a real `.kicad_mod`,
+ * falling back to pad extents + 0.5mm only when a footprint has no F.CrtYd layer geometry.
+ */
+function parseFootprintCourtyard(
+  rawMod: string,
+  realPads: Array<{ x: number; y: number; w: number; h: number }>
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const include = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+
+  for (const kw of ['fp_line', 'fp_rect', 'fp_circle', 'fp_poly'] as const) {
+    for (const seg of findSexprBlocks(rawMod, kw)) {
+      if (!/\(\s*layer\s+"F\.CrtYd"\s*\)/.test(seg)) continue;
+      for (const m of seg.matchAll(/\(\s*(?:start|end|center|xy)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/g)) {
+        const px = Number(m[1]);
+        const py = Number(m[2]);
+        include(px, py);
+        if (kw === 'fp_circle') {
+          // Conservative symmetric expansion for circles defined by (center cx cy) (end ex ey)
+          const cm = seg.match(/\(\s*center\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/);
+          const em = seg.match(/\(\s*end\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/);
+          if (cm && em) {
+            const cx = Number(cm[1]);
+            const cy = Number(cm[2]);
+            const r = Math.hypot(Number(em[1]) - cx, Number(em[2]) - cy);
+            include(cx - r, cy - r);
+            include(cx + r, cy + r);
+          }
+        }
+      }
+    }
+  }
+
+  if (Number.isFinite(minX) && Number.isFinite(maxX) && maxX > minX && maxY > minY) {
+    return {
+      minX: Number(minX.toFixed(4)),
+      minY: Number(minY.toFixed(4)),
+      maxX: Number(maxX.toFixed(4)),
+      maxY: Number(maxY.toFixed(4)),
+    };
+  }
+
+  for (const p of realPads) {
+    include(p.x - p.w / 2 - 0.5, p.y - p.h / 2 - 0.5);
+    include(p.x + p.w / 2 + 0.5, p.y + p.h / 2 + 0.5);
+  }
+  if (!Number.isFinite(minX)) return { minX: -2, minY: -2, maxX: 2, maxY: 2 };
+  return {
+    minX: Number(minX.toFixed(4)),
+    minY: Number(minY.toFixed(4)),
+    maxX: Number(maxX.toFixed(4)),
+    maxY: Number(maxY.toFixed(4)),
+  };
+}
+
+/**
+ * Extracts real symbol bounding box in KiCad symbol-local coordinates (Y+ up) from rectangles & pins.
+ */
+function parseSymbolBBox(
+  rawSym: string,
+  pins: ResolvedSymbolPin[]
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const inc = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+  for (const seg of findSexprBlocks(rawSym, 'rectangle')) {
+    for (const m of seg.matchAll(/\(\s*(?:start|end)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/g)) {
+      inc(Number(m[1]), Number(m[2]));
+    }
+  }
+  for (const p of pins) {
+    inc(p.x, p.y);
+  }
+  if (!Number.isFinite(minX)) return { minX: -10, minY: -10, maxX: 10, maxY: 10 };
+  return { minX, minY, maxX, maxY };
+}
+
+/**
+ * Preserves a child symbol's own `(property "Value" ...)` and `(property "Description" ...)`
+ * when flattening a KiCad `(extends "PARENT")` chain so e.g. MAX485E doesn't display LTC2850xS8.
+ */
+function applyChildSymbolProperties(effectiveRaw: string, childRaw: string): string {
+  let out = effectiveRaw;
+  for (const propName of ['Value', 'Description', 'Footprint', 'Datasheet']) {
+    const childRe = new RegExp(`\\(\\s*property\\s+"${propName}"\\s+"([^"]*)"`);
+    const cm = childRaw.match(childRe);
+    if (!cm) continue;
+    const parentRe = new RegExp(`(\\(\\s*property\\s+"${propName}"\\s+)"[^"]*"`);
+    if (parentRe.test(out)) {
+      out = out.replace(parentRe, `$1"${cm[1]}"`);
+    }
+  }
+  return out;
+}
+
+/**
  * Suggests close names from an array so error reports are directly actionable.
  */
 function findCloseMatches(target: string, pool: string[], limit = 6): string[] {
@@ -480,12 +646,15 @@ export function resolveKiCadAssets(
 
           // For standalone lib_symbols embedding in .kicad_sch, flatten to base ancestor graphics/pins
           // while renaming both the outer symbol header AND nested sub-unit headers (e.g. PARENT_0_1 -> CHILD_0_1)
+          // and preserving the child symbol's own Value/Description/Footprint/Datasheet properties.
           let effectiveRaw = baseRaw.replace(/^\(\s*symbol\s+"[^"]+"/, `(symbol "${libName}:${symName}"`);
           if (baseName !== symName) {
             const subUnitRe = new RegExp(`(\\(\\s*symbol\\s+")${escapeRegExp(baseName)}(_\\d+_\\d+")`, 'g');
             effectiveRaw = effectiveRaw.replace(subUnitRe, `$1${symName}$2`);
+            effectiveRaw = applyChildSymbolProperties(effectiveRaw, rawSym);
           }
           const pins = parsePinsFromRawSymbol(baseRaw);
+          const bbox = parseSymbolBBox(baseRaw, pins);
 
           // Strict pin compatibility check for every connected port on this module
           const usedPorts = connectedPortsByMod.get(mod.id) ?? new Set<string>();
@@ -521,6 +690,7 @@ export function resolveKiCadAssets(
               rawSexpr: effectiveRaw,
               pins,
               portPinMap,
+              bbox,
             };
             // Store per-module port map too in case multiple modules share the same libId
             symbols[`__mod:${mod.id}`] = {
@@ -528,6 +698,7 @@ export function resolveKiCadAssets(
               rawSexpr: effectiveRaw,
               pins,
               portPinMap,
+              bbox,
             };
           }
         }
@@ -574,7 +745,9 @@ export function resolveKiCadAssets(
           });
         } else {
           const rawMod = fs.readFileSync(modFile, 'utf8');
-          const realPads = parsePadNumbersFromFootprint(rawMod);
+          const realPadNumbers = parsePadNumbersFromFootprint(rawMod);
+          const realPads = parseRealPadsFromFootprint(rawMod);
+          const courtyard = parseFootprintCourtyard(rawMod, realPads);
 
           // Check that mapped connected pins actually have matching pads on the real footprint
           const usedPorts = connectedPortsByMod.get(mod.id) ?? new Set<string>();
@@ -584,7 +757,7 @@ export function resolveKiCadAssets(
           if (symAsset) {
             for (const portId of usedPorts) {
               const mappedPin = symAsset.portPinMap[portId];
-              if (mappedPin && !realPads.includes(mappedPin.number)) {
+              if (mappedPin && !realPadNumbers.includes(mappedPin.number)) {
                 missingPads.push(`${portId} -> pad "${mappedPin.number}"`);
               }
             }
@@ -597,13 +770,15 @@ export function resolveKiCadAssets(
               module: mod.dslName,
               target: fpId,
               message: `Real footprint "${fpId}" is missing pad(s) required by symbol "${libId}" for module "${mod.dslName}": [${missingPads.join(', ')}].`,
-              hint: `Real footprint defines ${realPads.length} pad(s): [${realPads.slice(0, 16).join(', ')}${realPads.length > 16 ? ', ...' : ''}].`,
+              hint: `Real footprint defines ${realPadNumbers.length} pad(s): [${realPadNumbers.slice(0, 16).join(', ')}${realPadNumbers.length > 16 ? ', ...' : ''}].`,
             });
           } else {
             footprints[fpId] = {
               footprintId: fpId,
               rawMod,
-              padNumbers: realPads,
+              padNumbers: realPadNumbers,
+              realPads,
+              courtyard,
             };
           }
         }
@@ -625,10 +800,13 @@ export function resolveKiCadAssets(
       });
     } else {
       const rawMod = fs.readFileSync(mhFile, 'utf8');
+      const mhPads = parseRealPadsFromFootprint(rawMod);
       footprints[mhId] = {
         footprintId: mhId,
         rawMod,
         padNumbers: parsePadNumbersFromFootprint(rawMod),
+        realPads: mhPads,
+        courtyard: parseFootprintCourtyard(rawMod, mhPads),
       };
     }
   }
@@ -655,10 +833,13 @@ export function resolveKiCadAssets(
       });
     } else {
       const rawMod = fs.readFileSync(xtalFile, 'utf8');
+      const xtalPads = parseRealPadsFromFootprint(rawMod);
       footprints[xtalId] = {
         footprintId: xtalId,
         rawMod,
         padNumbers: parsePadNumbersFromFootprint(rawMod),
+        realPads: xtalPads,
+        courtyard: parseFootprintCourtyard(rawMod, xtalPads),
       };
     }
   }

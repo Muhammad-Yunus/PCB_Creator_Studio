@@ -30,6 +30,7 @@ import {
 } from './db.ts';
 import { detectKiCadCli, runNativeKiCadCli } from './kicadCliRunner.ts';
 import { discoverKiCadLibraryDirs, resolveKiCadAssets } from './kicadLibraryResolver.ts';
+import { solveAndRouteRealPcb } from './realPcbEngine.ts';
 
 export const PROJECTS_ROOT = path.resolve(process.cwd(), 'projects');
 
@@ -518,8 +519,15 @@ export function runProjectBuild(slug: string): ProjectFullState {
     return getProjectFullState(safeSlug);
   }
 
-  // All real KiCad symbols, footprints, pins, and pads passed! Write REAL verbatim KiCad files.
-  const artifacts = generateStrictKiCadArtifacts(compiled, pcbLayout, resolved, kicadCli.majorVersion);
+  // All real KiCad symbols, footprints, pins, and pads passed!
+  // Run real geometry-driven placement & DRC-aware 2-layer grid A* router on parsed .kicad_mod geometry.
+  const realPcbLayout = solveAndRouteRealPcb(compiled, resolved);
+  logBoth(
+    realPcbLayout.metrics.unconnectedCount === 0 && realPcbLayout.metrics.drcErrors === 0 ? 'info' : 'warn',
+    `[Real PCB Engine] Placed ${realPcbLayout.metrics.componentCount} footprints (0 fake coords), routed ${realPcbLayout.metrics.routedNets}/${realPcbLayout.metrics.totalNets} nets (${realPcbLayout.metrics.totalTrackLengthMm}mm copper, ${realPcbLayout.vias.length} vias, ${realPcbLayout.metrics.unconnectedCount} unrouted, ${realPcbLayout.metrics.drcErrors} DRC error(s)).`
+  );
+
+  const artifacts = generateStrictKiCadArtifacts(compiled, realPcbLayout, resolved, kicadCli.majorVersion);
   fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_sch`), artifacts.schContent, 'utf8');
   fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_pcb`), artifacts.pcbContent, 'utf8');
   fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_dru`), artifacts.druContent, 'utf8');
@@ -539,15 +547,15 @@ export function runProjectBuild(slug: string): ProjectFullState {
   writeValidationReport(buildDir, safeSlug, nativeRes.errors, resolved.symbolDir, resolved.footprintDir);
 
   const durationMs = Math.max(1, Date.now() - started);
-  const totalErr = nativeRes.errors.length + pcbLayout.metrics.dslErrors;
-  const totalWarn = pcbLayout.metrics.drcWarnings + pcbLayout.metrics.ercWarnings;
+  const totalErr = nativeRes.errors.length + realPcbLayout.metrics.dslErrors + realPcbLayout.metrics.drcErrors;
+  const totalWarn = realPcbLayout.metrics.drcWarnings + realPcbLayout.metrics.ercWarnings;
   const status: 'passed' | 'warnings' | 'failed' =
     totalErr > 0 ? 'failed' : totalWarn > 0 ? 'warnings' : 'passed';
 
   const summary =
     totalErr > 0
-      ? `Build FAILED (${totalErr} error(s)) in ${durationMs}ms.`
-      : `Real KiCad build PASSED in ${durationMs}ms — exported real symbol/footprint schematic & PCB.`;
+      ? `Build FAILED (${totalErr} error(s), ${realPcbLayout.metrics.unconnectedCount} unrouted) in ${durationMs}ms.`
+      : `Real KiCad build PASSED in ${durationMs}ms — ${realPcbLayout.metrics.routedNets}/${realPcbLayout.metrics.totalNets} nets routed (${realPcbLayout.metrics.totalTrackLengthMm}mm copper, ${realPcbLayout.vias.length} vias).`;
   logBoth(status === 'failed' ? 'error' : status === 'warnings' ? 'warn' : 'success', `[Stage 3/3] ${summary}`);
 
   dbUpsertProject({
@@ -555,7 +563,7 @@ export function runProjectBuild(slug: string): ProjectFullState {
     name: row.name,
     description: row.description,
     targetMcu: row.target_mcu,
-    netCount: pcbLayout.metrics.totalNets,
+    netCount: realPcbLayout.metrics.totalNets,
     moduleCount: compiled.modules.length,
     drcErrors: totalErr,
     drcWarnings: totalWarn,
@@ -566,12 +574,12 @@ export function runProjectBuild(slug: string): ProjectFullState {
     projectSlug: safeSlug,
     status,
     durationMs,
-    netCount: pcbLayout.metrics.totalNets,
-    routedCount: pcbLayout.metrics.routedNets,
+    netCount: realPcbLayout.metrics.totalNets,
+    routedCount: realPcbLayout.metrics.routedNets,
     drcErrors: totalErr,
     drcWarnings: totalWarn,
-    ercErrors: pcbLayout.metrics.ercErrors,
-    ercWarnings: pcbLayout.metrics.ercWarnings,
+    ercErrors: realPcbLayout.metrics.ercErrors,
+    ercWarnings: realPcbLayout.metrics.ercWarnings,
     summary,
   });
 

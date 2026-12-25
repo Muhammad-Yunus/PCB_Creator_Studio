@@ -242,7 +242,19 @@ export function runNativeKiCadCli(
   if (fs.existsSync(pcbSvg)) fs.rmSync(pcbSvg, { force: true });
   const pcbRes = runStep(
     bin,
-    ['pcb', 'export', 'svg', '--layers', 'F.Cu,B.Cu,F.SilkS,Edge.Cuts', '--output', pcbSvg, pcbFile],
+    [
+      'pcb',
+      'export',
+      'svg',
+      '--page-size-mode',
+      '2',
+      '--exclude-drawing-sheet',
+      '--layers',
+      'F.Cu,B.Cu,F.SilkS,Edge.Cuts,F.CrtYd',
+      '--output',
+      pcbSvg,
+      pcbFile,
+    ],
     'pcb export svg'
   );
   if (!pcbRes.ok || !fs.existsSync(pcbSvg) || fs.statSync(pcbSvg).size === 0) {

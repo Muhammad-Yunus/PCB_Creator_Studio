@@ -183,6 +183,7 @@ export interface PlacedFootprint {
   refDes: string;
   value: string;
   kicadFootprint: string;
+  rotationDeg?: number;
   edgePosition?: EdgePosition;
   highVoltage?: boolean;
   pads: PlacedPad[];
