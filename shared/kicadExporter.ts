@@ -42,6 +42,8 @@ export interface ResolvedFootprintAsset {
   padNumbers: string[];
   realPads: RealFootprintPad[];
   courtyard: RealBBox;
+  /** Outward cable/wire-entry unit direction in footprint-local KiCad coordinates (Y+ down), inferred strictly from real .kicad_mod geometry. */
+  matingDirLocal?: { dx: -1 | 0 | 1; dy: -1 | 0 | 1; source: string } | null;
 }
 
 export interface ResolvedSupportPartAsset {

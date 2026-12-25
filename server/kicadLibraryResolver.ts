@@ -397,6 +397,133 @@ function parseFootprintCourtyard(
 }
 
 /**
+ * Infers the outward mating/cable-entry unit direction of a real KiCad board-edge connector
+ * in footprint-local coordinates (Y+ down) directly from the `.kicad_mod` geometry:
+ *   1. Signal solder pads vs F.CrtYd center asymmetry (works for RJ45 MagJack, USB, SD, DC Jack, DB9, HDMI).
+ *   2. Horizontal terminal block F.SilkS / F.Fab interior wire-entry line density + Pin 1 marker side.
+ * Returns null for vertical/symmetric parts so placement never invents a fake cable-entry face.
+ */
+function inferConnectorMatingDirLocal(
+  fpId: string,
+  rawMod: string,
+  realPads: Array<{ number: string; x: number; y: number; w: number; h: number; drill: number; type: string }>,
+  courtyard: { minX: number; minY: number; maxX: number; maxY: number }
+): { dx: -1 | 0 | 1; dy: -1 | 0 | 1; source: string } | null {
+  const lower = fpId.toLowerCase();
+  const isVertical = lower.includes('_vertical') || lower.includes('mountinghole');
+  if (isVertical) return null;
+
+  const isConnectorLike =
+    lower.startsWith('connector_') ||
+    lower.startsWith('terminalblock_') ||
+    lower.includes('rj45') ||
+    lower.includes('magjack') ||
+    lower.includes('usb') ||
+    lower.includes('hdmi') ||
+    lower.includes('barreljack') ||
+    lower.includes('sd_') ||
+    lower.includes('microsd') ||
+    lower.includes('db9') ||
+    lower.includes('dsub') ||
+    lower.includes('terminalblock') ||
+    lower.includes('mkds') ||
+    lower.includes('wago') ||
+    lower.includes('horizontal');
+
+  if (!isConnectorLike) return null;
+
+  const crtCx = (courtyard.minX + courtyard.maxX) / 2;
+  const crtCy = (courtyard.minY + courtyard.maxY) / 2;
+  const crtW = Math.max(0.1, courtyard.maxX - courtyard.minX);
+  const crtH = Math.max(0.1, courtyard.maxY - courtyard.minY);
+
+  // Filter strictly to electrical signal pads (exclude NPTH mounting pegs, shield tabs, LED front pins)
+  const elecPads = realPads.filter(
+    (p) =>
+      p.type !== 'np_thru_hole' &&
+      p.number !== '' &&
+      !/^(sh|shield|mp|mh|peg|gnd_sh)$/i.test(p.number)
+  );
+  const minDrill = elecPads.reduce((m, p) => (p.drill > 0 ? Math.min(m, p.drill) : m), Infinity);
+  let signalPads = elecPads.filter((p) => {
+    if (Number.isFinite(minDrill) && p.drill > minDrill * 1.45) return false;
+    return true;
+  });
+  // MagJack footprints (e.g. RJMG1BD3B8K1ANR) use R1..R8 for rear signal pins and L1..L4 for front LED pins
+  const rjSigPads = signalPads.filter((p) => /^R\d+$/i.test(p.number));
+  if (rjSigPads.length >= 4) {
+    signalPads = rjSigPads;
+  }
+
+  // Tier A: Strong signal-pad-to-courtyard asymmetry (rear pins vs front mating opening)
+  if (signalPads.length > 0) {
+    const pinCx = signalPads.reduce((s, p) => s + p.x, 0) / signalPads.length;
+    const pinCy = signalPads.reduce((s, p) => s + p.y, 0) / signalPads.length;
+    const vx = crtCx - pinCx;
+    const vy = crtCy - pinCy;
+    const ax = Math.abs(vx);
+    const ay = Math.abs(vy);
+
+    // Threshold: clear physical overhang (>= 1.4mm and >= 12% of that axis)
+    if (ay >= 1.4 && ay >= crtH * 0.12 && ay >= ax * 1.15) {
+      return { dx: 0, dy: vy > 0 ? 1 : -1, source: 'pad_vs_courtyard' };
+    }
+    if (ax >= 1.4 && ax >= crtW * 0.12 && ax >= ay * 1.15) {
+      return { dx: vx > 0 ? 1 : -1, dy: 0, source: 'pad_vs_courtyard' };
+    }
+  }
+
+  // Tier B: Horizontal screw terminal blocks (pins centered in body, wire entry on silkscreen slot side)
+  if (lower.includes('terminalblock') || lower.includes('mkds') || lower.includes('horizontal')) {
+    const pinCy =
+      signalPads.length > 0
+        ? signalPads.reduce((s, p) => s + p.y, 0) / signalPads.length
+        : crtCy;
+
+    // Measure horizontal long line features on F.SilkS & F.Fab (wire-entry clamp face has dense double bars)
+    let posScore = 0;
+    let negScore = 0;
+    for (const seg of findSexprBlocks(rawMod, 'fp_line')) {
+      if (!/\(\s*layer\s+"F\.(?:SilkS|Fab)"\s*\)/.test(seg)) continue;
+      const sM = seg.match(/\(\s*start\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/);
+      const eM = seg.match(/\(\s*end\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/);
+      if (!sM || !eM) continue;
+      const x1 = Number(sM[1]);
+      const y1 = Number(sM[2]);
+      const x2 = Number(eM[1]);
+      const y2 = Number(eM[2]);
+      const isHoriz = Math.abs(y2 - y1) <= 0.15 && Math.abs(x2 - x1) >= crtW * 0.45;
+      if (!isHoriz) continue;
+      const ly = (y1 + y2) / 2;
+      if (ly > pinCy + 0.5) posScore += 1;
+      else if (ly < pinCy - 0.5) negScore += 1;
+    }
+    // Pin 1 silkscreen triangle/polygon marker sits on the wire-entry face in official KiCad horizontal blocks
+    for (const seg of findSexprBlocks(rawMod, 'fp_poly')) {
+      if (!/\(\s*layer\s+"F\.SilkS"\s*\)/.test(seg)) continue;
+      for (const m of seg.matchAll(/\(\s*xy\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)/g)) {
+        const py = Number(m[2]);
+        if (py > pinCy + 1.0) posScore += 0.5;
+        else if (py < pinCy - 1.0) negScore += 0.5;
+      }
+    }
+
+    if (posScore > negScore + 0.4) {
+      return { dx: 0, dy: 1, source: 'silkscreen_wire_entry' };
+    }
+    if (negScore > posScore + 0.4) {
+      return { dx: 0, dy: -1, source: 'silkscreen_wire_entry' };
+    }
+    // Official KiCad horizontal terminal block fallback convention: wire entry faces +Y
+    if (lower.includes('terminalblock') && lower.includes('horizontal')) {
+      return { dx: 0, dy: 1, source: 'kicad_terminalblock_horizontal_convention' };
+    }
+  }
+
+  return null;
+}
+
+/**
  * Extracts real symbol bounding box in KiCad symbol-local coordinates (Y+ up) from rectangles & pins.
  */
 function parseSymbolBBox(
@@ -717,12 +844,14 @@ export function resolveKiCadAssets(
     const padNumbers = parsePadNumbersFromFootprint(rawMod);
     const realPads = parseRealPadsFromFootprint(rawMod);
     const courtyard = parseFootprintCourtyard(rawMod, realPads);
+    const matingDirLocal = inferConnectorMatingDirLocal(fpId, rawMod, realPads, courtyard);
     const asset: ResolvedFootprintAsset = {
       footprintId: fpId,
       rawMod,
       padNumbers,
       realPads,
       courtyard,
+      matingDirLocal,
     };
     rawFpAssetCache.set(fpId, asset);
     return { ok: true, asset };
@@ -941,6 +1070,7 @@ export function resolveKiCadAssets(
               padNumbers: realPadNumbers,
               realPads,
               courtyard,
+              matingDirLocal: inferConnectorMatingDirLocal(fpId, rawMod, realPads, courtyard),
             };
           }
         }

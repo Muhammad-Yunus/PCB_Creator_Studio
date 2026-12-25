@@ -57,6 +57,7 @@ interface PlacedMeta {
   isPowerEntry?: boolean;
   isSupport?: boolean;
   supportGroup?: ResolvedSupportPartAsset['group'];
+  matingDirLocal?: { dx: -1 | 0 | 1; dy: -1 | 0 | 1; source: string } | null;
 }
 
 interface NetSpec {
@@ -71,7 +72,7 @@ const GRID_MM = 0.25;
 const EDGE_MARGIN_MM = 2.0;
 const TRACE_EDGE_MARGIN_MM = 0.75;
 const ROUTE_CHANNEL_GAP_MM = 2.4;
-const SUPPORT_GAP_MM = 0.55;
+const SUPPORT_GAP_MM = 0.85;
 const CRYSTAL_MCU_GAP_MM = 0.75;
 const ROTATIONS = [0, 90, 180, 270] as const;
 
@@ -115,6 +116,39 @@ function rotatedWorldBox(cx: number, cy: number, rotDeg: number, local: RealBBox
     maxX: Math.max(...corners.map((p) => p.x)),
     maxY: Math.max(...corners.map((p) => p.y)),
   };
+}
+
+/**
+ * Returns the exact footprint origin (ox, oy) whose rotated F.CrtYd center lands at (worldCx, worldCy).
+ * Critical for asymmetric KiCad thru-hole footprints where Pin 1 is at (0, 0) instead of body center!
+ */
+function originForWorldCrtCenter(
+  worldCx: number,
+  worldCy: number,
+  rotDeg: number,
+  localCrt: RealBBox
+): { ox: number; oy: number } {
+  const lx = (localCrt.minX + localCrt.maxX) / 2;
+  const ly = (localCrt.minY + localCrt.maxY) / 2;
+  const off = transformLocalPoint(0, 0, rotDeg, lx, ly);
+  return { ox: worldCx - off.x, oy: worldCy - off.y };
+}
+
+/**
+ * Returns the exact KiCad rotationDeg (0/90/180/270) that aligns a footprint's real local mating/cable-entry
+ * direction with the desired board-edge outward normal (e.g. top=(0,-1), bottom=(0,+1), left=(-1,0), right=(+1,0)).
+ */
+function rotationForOutwardDir(
+  localDir: { dx: -1 | 0 | 1; dy: -1 | 0 | 1 },
+  targetDir: { dx: -1 | 0 | 1; dy: -1 | 0 | 1 }
+): number {
+  for (const rotDeg of ROTATIONS) {
+    const r = transformLocalPoint(0, 0, rotDeg, localDir.dx, localDir.dy);
+    if (Math.round(r.x) === targetDir.dx && Math.round(r.y) === targetDir.dy) {
+      return rotDeg;
+    }
+  }
+  return 0;
 }
 
 function rotatedPadDims(w: number, h: number, rotDeg: number): { w: number; h: number } {
@@ -616,11 +650,15 @@ export function solveAndRouteRealPcb(
       allWorldPads: all,
       isSupport: true,
       supportGroup: sup.sp.group,
+      matingDirLocal: sup.sp.footprint.matingDirLocal ?? null,
     };
   };
 
   /**
-   * Finds the closest non-colliding placement around `(targetX, targetY)` inside optional search box.
+   * Finds the closest non-colliding placement whose **world F.CrtYd center** sits closest to `(targetX, targetY)`.
+   * Internally converts each candidate world courtyard center `(wx, wy)` back to the exact footprint origin `(ox, oy)`
+   * so asymmetric footprints (Pin 1 at `(0,0)`, e.g. RJ45 MagJack & Phoenix MKDS) never shift or flip 180°.
+   * Returns exact footprint origin `{ cx: ox, cy: oy, rotDeg }` ready for `makeModMeta` / `makeSupportMeta`.
    */
   const placeNearTarget = (
     courtyard: RealBBox,
@@ -633,10 +671,10 @@ export function solveAndRouteRealPcb(
       radius?: number;
       step?: number;
       edgeAllowance?: number;
-      scoreExtra?: (cx: number, cy: number, rotDeg: number) => number;
+      scoreExtra?: (ox: number, oy: number, rotDeg: number) => number;
     }
   ): { cx: number; cy: number; rotDeg: number } => {
-    const gaps = opts?.minGapList ?? [SUPPORT_GAP_MM, 0.25, 0.05];
+    const gaps = opts?.minGapList ?? [SUPPORT_GAP_MM, 0.5, 0.25, 0.08];
     const radius = opts?.radius ?? Math.max(W, H);
     const step = opts?.step ?? 1.5;
     const edgeAllow = opts?.edgeAllowance ?? EDGE_MARGIN_MM;
@@ -648,17 +686,19 @@ export function solveAndRouteRealPcb(
     for (const gap of gaps) {
       let bestCost = Infinity;
       let best: { cx: number; cy: number; rotDeg: number } | null = null;
-      for (const rotDeg of rotOrder) {
-        for (let x = xMin; x <= xMax; x += step) {
-          for (let y = yMin; y <= yMax; y += step) {
-            const wc = rotatedWorldBox(x, y, rotDeg, courtyard);
+      for (let ri = 0; ri < rotOrder.length; ri++) {
+        const rotDeg = rotOrder[ri];
+        for (let wx = xMin; wx <= xMax; wx += step) {
+          for (let wy = yMin; wy <= yMax; wy += step) {
+            const { ox, oy } = originForWorldCrtCenter(wx, wy, rotDeg, courtyard);
+            const wc = rotatedWorldBox(ox, oy, rotDeg, courtyard);
             if (hitsAnyConstraint(wc, placed, gap, isHV, edgeAllow)) continue;
-            const dCost = Math.hypot(x - targetX, y - targetY);
-            const extra = opts?.scoreExtra ? opts.scoreExtra(x, y, rotDeg) : 0;
-            const c = dCost + extra;
+            const dCost = Math.hypot(wx - targetX, wy - targetY);
+            const extra = opts?.scoreExtra ? opts.scoreExtra(ox, oy, rotDeg) : 0;
+            const c = dCost + extra + ri * 0.08;
             if (c < bestCost) {
               bestCost = c;
-              best = { cx: r2(x), cy: r2(y), rotDeg };
+              best = { cx: r2(ox), cy: r2(oy), rotDeg };
             }
           }
         }
@@ -672,93 +712,162 @@ export function solveAndRouteRealPcb(
         minGapList: [0.35, 0.1, 0.02],
         radius: Math.max(W, H),
         step: 2.0,
-        edgeAllowance: 1.0,
+        edgeAllowance: 0.9,
         scoreExtra: opts?.scoreExtra,
       });
     }
 
-    return { cx: r2(Math.max(6, Math.min(W - 6, targetX))), cy: r2(Math.max(6, Math.min(H - 6, targetY))), rotDeg: rotOrder[0] ?? 0 };
+    const fbRot = rotOrder[0] ?? 0;
+    const { ox, oy } = originForWorldCrtCenter(
+      Math.max(6, Math.min(W - 6, targetX)),
+      Math.max(6, Math.min(H - 6, targetY)),
+      fbRot,
+      courtyard
+    );
+    return { cx: r2(ox), cy: r2(oy), rotDeg: fbRot };
   };
 
   // --- STAGE 1: Real-World Zoned Component Placement (ALL 45 Parts!) ---
   const coreMod = modules.find((m) => m.typeKey === 'stm32f103.BluePillCore') ?? modules[0];
 
-  // TIER 1: Lock board-edge connectors FIRST along real board perimeter
+  // TIER 1: Lock board-edge connectors FIRST along real board perimeter, strictly oriented OUTWARD
+  // using matingDirLocal inferred directly from each real `.kicad_mod` file!
   const edgeConnectors = allSupports.filter((s) => s.sp.refPrefix === 'J');
   for (const jc of edgeConnectors) {
     const cyB = jc.sp.footprint.courtyard;
-    const hw = (cyB.maxX - cyB.minX) / 2;
-    const hh = (cyB.maxY - cyB.minY) / 2;
+    const mating = jc.sp.footprint.matingDirLocal ?? null;
+    const rawW = cyB.maxX - cyB.minX;
+    const rawH = cyB.maxY - cyB.minY;
     let tx = W * 0.5;
     let ty = H * 0.5;
-    let rots: readonly number[] = ROTATIONS;
+    let rots: readonly number[] = [0];
+    let edgeAllowance = 0.8;
+
+    const lockOutward = (targetDir: { dx: -1 | 0 | 1; dy: -1 | 0 | 1 }, fallbackRot: number): number => {
+      if (mating) return rotationForOutwardDir(mating, targetDir);
+      return fallbackRot;
+    };
+
+    const placedDims = (rotDeg: number): { hw: number; hh: number } => {
+      const box = rotatedWorldBox(0, 0, rotDeg, cyB);
+      return { hw: (box.maxX - box.minX) / 2, hh: (box.maxY - box.minY) / 2 };
+    };
 
     if (jc.sp.key === 'j_rj45') {
-      // Ethernet MagJack opens outward along declared top/bottom/side edge
-      const edgePt = edgeTargetPoint(jc.parentMod.edgePosition ?? board.rj45Edge, W, H, logicLeftMm);
-      tx = edgePt ? edgePt.x : W * 0.65;
-      ty = Math.max(hh + 1.5, edgePt ? edgePt.y : hh + 2);
-      if (ty < H * 0.35) {
-        ty = hh + 1.2;
-        rots = [180, 0];
+      const edge = jc.parentMod.edgePosition ?? board.rj45Edge ?? 'top_center';
+      let targetDir: { dx: -1 | 0 | 1; dy: -1 | 0 | 1 } = { dx: 0, dy: -1 };
+      if (edge === 'bottom_left' || edge === 'bottom_right' || edge === 'bottom_center') targetDir = { dx: 0, dy: 1 };
+      else if (edge === 'left') targetDir = { dx: -1, dy: 0 };
+      else if (edge === 'right') targetDir = { dx: 1, dy: 0 };
+      const reqRot = lockOutward(targetDir, 180);
+      rots = [reqRot]; // HARD LOCK outward toward cable plug!
+      const { hw, hh } = placedDims(reqRot);
+      const edgePt = edgeTargetPoint(edge, W, H, logicLeftMm);
+      if (targetDir.dy === -1) {
+        // Flush to TOP edge, cleanly right of STM32 & left of H2 mounting hole
+        tx = Math.min(W - hw - 10, Math.max(logicLeftMm + hw + 28, edgePt ? edgePt.x + 8 : W * 0.62));
+        ty = hh + edgeAllowance;
+      } else if (targetDir.dy === 1) {
+        tx = Math.min(W - hw - 10, Math.max(logicLeftMm + hw + 10, edgePt ? edgePt.x : W * 0.62));
+        ty = H - hh - edgeAllowance;
+      } else if (targetDir.dx === 1) {
+        tx = W - hw - edgeAllowance;
+        ty = Math.max(hh + 10, Math.min(H - hh - 10, edgePt ? edgePt.y : H * 0.4));
+      } else {
+        tx = logicLeftMm + hw + edgeAllowance;
+        ty = Math.max(hh + 10, Math.min(H - hh - 10, edgePt ? edgePt.y : H * 0.4));
       }
     } else if (jc.sp.key === 'j_rs485') {
-      const edgePt = edgeTargetPoint(jc.parentMod.edgePosition ?? board.rs485Edge, W, H, logicLeftMm);
-      tx = edgePt ? Math.min(W - hw - 9, Math.max(hw + 9, edgePt.x)) : W - hw - 10;
-      ty = H - hh - 1.5;
-      rots = [0, 180];
+      const edge = jc.parentMod.edgePosition ?? board.rs485Edge ?? 'bottom_right';
+      let targetDir: { dx: -1 | 0 | 1; dy: -1 | 0 | 1 } = { dx: 0, dy: 1 };
+      if (edge === 'top_left' || edge === 'top_right' || edge === 'top_center') targetDir = { dx: 0, dy: -1 };
+      else if (edge === 'right') targetDir = { dx: 1, dy: 0 };
+      else if (edge === 'left') targetDir = { dx: -1, dy: 0 };
+      const reqRot = lockOutward(targetDir, 0);
+      rots = [reqRot]; // HARD LOCK outward wire entry!
+      const { hw, hh } = placedDims(reqRot);
+      const edgePt = edgeTargetPoint(edge, W, H, logicLeftMm);
+      if (targetDir.dy === 1) {
+        tx = Math.min(W - hw - 10, Math.max(logicLeftMm + hw + 10, edgePt ? edgePt.x : W - hw - 11));
+        ty = H - hh - edgeAllowance;
+      } else if (targetDir.dy === -1) {
+        tx = Math.min(W - hw - 10, Math.max(logicLeftMm + hw + 10, edgePt ? edgePt.x : W - hw - 11));
+        ty = hh + edgeAllowance;
+      } else if (targetDir.dx === 1) {
+        tx = W - hw - edgeAllowance;
+        ty = Math.max(hh + 10, Math.min(H - hh - 10, edgePt ? edgePt.y : H * 0.65));
+      } else {
+        tx = logicLeftMm + hw + edgeAllowance;
+        ty = Math.max(hh + 10, Math.min(H - hh - 10, edgePt ? edgePt.y : H * 0.65));
+      }
     } else if (jc.sp.key === 'j_pwr') {
-      tx = Math.max(logicLeftMm + hw + 10, 16);
-      ty = H - hh - 1.5;
-      rots = [0, 180];
+      const reqRot = lockOutward({ dx: 0, dy: 1 }, 0);
+      rots = [reqRot]; // HARD LOCK outward wire entry toward bottom edge!
+      const { hw, hh } = placedDims(reqRot);
+      tx = Math.max(logicLeftMm + hw + 10, 20);
+      ty = H - hh - edgeAllowance;
     } else if (jc.sp.key === 'j_swd') {
-      tx = logicLeftMm + Math.min(hw, hh) + 1.8;
+      // Vertical 1x4 programming header sits cleanly along the left board edge beside U1
+      rots = rawH >= rawW ? [0] : [90];
+      const { hw } = placedDims(rots[0]);
+      tx = logicLeftMm + hw + 1.4;
       ty = H * 0.48;
-      rots = [0, 90, 180, 270];
+      edgeAllowance = 1.2;
     } else if (jc.sp.key === 'j_can') {
-      tx = W - hw - 1.8;
+      const reqRot = lockOutward({ dx: 1, dy: 0 }, 90);
+      rots = [reqRot];
+      const { hw } = placedDims(reqRot);
+      tx = W - hw - edgeAllowance;
       ty = H * 0.5;
-      rots = [90, 270, 0, 180];
     }
 
     const pos = placeNearTarget(cyB, tx, ty, rots, false, {
       minGapList: [1.5, 0.8, 0.3],
       radius: 18,
-      step: 1.5,
-      edgeAllowance: 1.0,
+      step: 1.0,
+      edgeAllowance,
     });
     placed.push(makeSupportMeta(jc, pos.cx, pos.cy, pos.rotDeg));
   }
 
-  // TIER 2: Place primary ICs in their clean functional zones aligned to their connectors
+  // TIER 2: Place primary ICs in clean functional zones aligned to their real outward connectors
+  const worldCenterOf = (pm: PlacedMeta): { x: number; y: number } => ({
+    x: (pm.worldCourtyard.minX + pm.worldCourtyard.maxX) / 2,
+    y: (pm.worldCourtyard.minY + pm.worldCourtyard.maxY) / 2,
+  });
+
   const zoneTargetForModule = (mod: (typeof modules)[number]): { x: number; y: number } => {
     const ownConn = placed.find((p) => p.isSupport && p.parentId === mod.id && p.typeKey === 'support.J');
     if (mod.typeKey === 'stm32f103.BluePillCore') {
-      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.34), y: r2(H * 0.48) };
+      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.33), y: r2(H * 0.46) };
     }
     if (mod.typeKey === 'w5500.EthernetModule') {
       if (ownConn) {
+        const cc = worldCenterOf(ownConn);
+        // Align W5500 right beneath J2's signal pins with a clean channel for 49.9Ω termination resistors
         return {
-          x: r2(Math.max(logicLeftMm + 16, Math.min(W - 14, ownConn.cx))),
-          y: r2(Math.max(18, Math.min(H - 18, ownConn.cy + 20))),
+          x: r2(Math.max(logicLeftMm + 18, Math.min(W - 18, cc.x - 4))),
+          y: r2(Math.max(20, Math.min(H - 15, ownConn.worldCourtyard.maxY + 13))),
         };
       }
-      return { x: r2(W * 0.68), y: r2(H * 0.52) };
+      return { x: r2(W * 0.64), y: r2(H * 0.56) };
     }
     if (mod.typeKey === 'max485.Transceiver') {
       if (ownConn) {
-        return { x: r2(ownConn.cx - 4), y: r2(Math.max(16, ownConn.cy - 13)) };
+        const cc = worldCenterOf(ownConn);
+        return { x: r2(Math.min(W - 9, cc.x)), y: r2(Math.max(18, ownConn.worldCourtyard.minY - 12)) };
       }
-      return { x: r2(W * 0.72), y: r2(H * 0.72) };
+      return { x: r2(W * 0.8), y: r2(H * 0.62) };
     }
     if (mod.typeKey === 'bme280.EnvSensor') {
-      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.32), y: r2(Math.max(10, H * 0.16)) };
+      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.3), y: r2(Math.max(9, H * 0.16)) };
     }
     if (mod.typeKey === 'PowerSupply_24V_3V3') {
       if (ownConn) {
-        return { x: r2(Math.max(logicLeftMm + 8, ownConn.cx + 4)), y: r2(Math.max(16, ownConn.cy - 14)) };
+        const cc = worldCenterOf(ownConn);
+        return { x: r2(Math.max(logicLeftMm + 12, cc.x - 1)), y: r2(Math.max(18, ownConn.worldCourtyard.minY - 12)) };
       }
-      return { x: r2(logicLeftMm + 16), y: r2(H * 0.76) };
+      return { x: r2(logicLeftMm + 18), y: r2(H * 0.68) };
     }
     return { x: r2(W * 0.5), y: r2(H * 0.5) };
   };
@@ -881,7 +990,7 @@ export function solveAndRouteRealPcb(
     const targetY = anchor ? anchor.y : parentMeta.cy;
 
     const isCrystal = sup.sp.refPrefix === 'Y';
-    const gapList = isCrystal ? [CRYSTAL_MCU_GAP_MM, 0.4] : [SUPPORT_GAP_MM, 0.3, 0.1];
+    const gapList = isCrystal ? [CRYSTAL_MCU_GAP_MM, 0.4] : [SUPPORT_GAP_MM, 0.5, 0.25, 0.1];
     const scoreExtra = (cx: number, cy: number, rotDeg: number): number => {
       // Minimize REAL pad-to-pad distance to matching nets on parent IC / crystal / connector
       let sum = 0;
@@ -1653,6 +1762,31 @@ export function solveAndRouteRealPcb(
           target: pm.refDes,
         });
       }
+    }
+  }
+
+  // Self-verify EVERY edge connector with a known real `.kicad_mod` matingDirLocal faces OUTWARD toward its nearest board edge
+  for (const pm of placed) {
+    if (!pm.isSupport || !pm.refDes.startsWith('J') || !pm.matingDirLocal) continue;
+    const out = transformLocalPoint(0, 0, pm.rotDeg, pm.matingDirLocal.dx, pm.matingDirLocal.dy);
+    const ox = Math.round(out.x);
+    const oy = Math.round(out.y);
+    const dTop = pm.worldCourtyard.minY;
+    const dBot = H - pm.worldCourtyard.maxY;
+    const dLeft = pm.worldCourtyard.minX;
+    const dRight = W - pm.worldCourtyard.maxX;
+    const distInFacingDir =
+      oy === -1 ? dTop : oy === 1 ? dBot : ox === -1 ? dLeft : ox === 1 ? dRight : Infinity;
+    const nearestEdgeDist = Math.min(dTop, dBot, dLeft, dRight);
+    if (distInFacingDir > nearestEdgeDist + 2.5 || distInFacingDir > 8.0) {
+      issues.push({
+        id: `drc-conn-dir-${pm.id}`,
+        severity: 'error',
+        source: 'DRC',
+        code: 'CONNECTOR_FACING_INWARD',
+        message: `Connector "${pm.refDes}" (${pm.value}) cable/wire entry faces inward (rot=${pm.rotDeg}°, clearance to faced edge=${distInFacingDir.toFixed(1)}mm vs nearest=${nearestEdgeDist.toFixed(1)}mm).`,
+        target: pm.refDes,
+      });
     }
   }
 
