@@ -1,0 +1,12 @@
+{
+  "slug": "stm32_industrial_controller",
+  "name": "STM32F103 Industrial Controller",
+  "description": "Monolithic 2-layer controller with W5500 Ethernet, MAX485 RS-485, 4-Ch isolated relays, and 24V buck power.",
+  "targetMcu": "STM32F103C8T6 (48-Pin LQFP)",
+  "boardSizeMm": [
+    100,
+    70
+  ],
+  "layers": 2,
+  "updatedAt": "2026-12-25T07:12:50.697Z"
+}

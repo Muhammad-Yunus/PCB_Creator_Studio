@@ -1,0 +1,6 @@
+{
+  "name": "PCB Creator Studio",
+  "description": "Declarative module-to-monolithic PCB compiler inspired by PSoC Creator and Visio with bi-directional atopile DSL sync, KiCad schematic rendering, deterministic 2D/3D PCB solver, and real KiCad project export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

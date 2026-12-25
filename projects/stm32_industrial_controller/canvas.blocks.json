@@ -1,0 +1,284 @@
+{
+  "updatedAt": "2026-12-25T07:12:50.697Z",
+  "gridSizePx": 16,
+  "blocks": [
+    {
+      "id": "mcu",
+      "dslName": "mcu",
+      "typeKey": "stm32f103.BluePillCore",
+      "x": 48,
+      "y": 48,
+      "tags": [
+        "CORE_IC",
+        "RIGID_CLUSTER"
+      ]
+    },
+    {
+      "id": "eth",
+      "dslName": "eth",
+      "typeKey": "w5500.EthernetModule",
+      "x": 416,
+      "y": 48,
+      "tags": [
+        "EDGE_CONNECTOR"
+      ],
+      "edgePosition": "top_right"
+    },
+    {
+      "id": "rs485",
+      "dslName": "rs485",
+      "typeKey": "max485.Transceiver",
+      "x": 416,
+      "y": 224,
+      "tags": [
+        "EDGE_CONNECTOR"
+      ],
+      "edgePosition": "bottom_left"
+    },
+    {
+      "id": "relays",
+      "dslName": "relays",
+      "typeKey": "relay_4ch.QuadRelayModule",
+      "x": 416,
+      "y": 384,
+      "tags": [
+        "ISOLATION_ZONE"
+      ],
+      "isolationGapMm": 4.5
+    },
+    {
+      "id": "power",
+      "dslName": "power",
+      "typeKey": "PowerSupply_24V_3V3",
+      "x": 48,
+      "y": 448,
+      "tags": [
+        "POWER_ENTRY",
+        "EDGE_CONNECTOR"
+      ],
+      "edgePosition": "bottom_right"
+    }
+  ],
+  "connections": [
+    {
+      "id": "c_eth_SCK_mcu_SPI1_SCK_SPI1_SCK",
+      "fromModule": "eth",
+      "fromPort": "SCK",
+      "toModule": "mcu",
+      "toPort": "SPI1_SCK",
+      "netName": "SPI1_SCK",
+      "bus": "spi",
+      "netclass": "HIGH_SPEED_SPI",
+      "widthMm": 0.25,
+      "critical": true,
+      "dslLine": 18
+    },
+    {
+      "id": "c_eth_MISO_mcu_SPI1_MISO_SPI1_MISO",
+      "fromModule": "eth",
+      "fromPort": "MISO",
+      "toModule": "mcu",
+      "toPort": "SPI1_MISO",
+      "netName": "SPI1_MISO",
+      "bus": "spi",
+      "netclass": "HIGH_SPEED_SPI",
+      "widthMm": 0.25,
+      "critical": true,
+      "dslLine": 18
+    },
+    {
+      "id": "c_eth_MOSI_mcu_SPI1_MOSI_SPI1_MOSI",
+      "fromModule": "eth",
+      "fromPort": "MOSI",
+      "toModule": "mcu",
+      "toPort": "SPI1_MOSI",
+      "netName": "SPI1_MOSI",
+      "bus": "spi",
+      "netclass": "HIGH_SPEED_SPI",
+      "widthMm": 0.25,
+      "critical": true,
+      "dslLine": 18
+    },
+    {
+      "id": "c_eth_CS_mcu_SPI1_NSS_SPI1_NSS",
+      "fromModule": "eth",
+      "fromPort": "CS",
+      "toModule": "mcu",
+      "toPort": "SPI1_NSS",
+      "netName": "SPI1_NSS",
+      "bus": "spi",
+      "netclass": "HIGH_SPEED_SPI",
+      "widthMm": 0.2,
+      "critical": true,
+      "dslLine": 18
+    },
+    {
+      "id": "c_rs485_RO_mcu_USART2_RX_USART2_RX",
+      "fromModule": "rs485",
+      "fromPort": "RO",
+      "toModule": "mcu",
+      "toPort": "USART2_RX",
+      "netName": "USART2_RX",
+      "bus": "uart",
+      "netclass": "UART_RS485",
+      "widthMm": 0.2,
+      "dslLine": 23
+    },
+    {
+      "id": "c_rs485_DI_mcu_USART2_TX_USART2_TX",
+      "fromModule": "rs485",
+      "fromPort": "DI",
+      "toModule": "mcu",
+      "toPort": "USART2_TX",
+      "netName": "USART2_TX",
+      "bus": "uart",
+      "netclass": "UART_RS485",
+      "widthMm": 0.2,
+      "dslLine": 23
+    },
+    {
+      "id": "c_relays_IN1_mcu_GPIO_B_RELAY_IN1",
+      "fromModule": "relays",
+      "fromPort": "IN1",
+      "toModule": "mcu",
+      "toPort": "GPIO_B",
+      "netName": "RELAY_IN1",
+      "bus": "relay",
+      "netclass": "RELAY_CTRL",
+      "widthMm": 0.2,
+      "dslLine": 27
+    },
+    {
+      "id": "c_relays_IN2_mcu_GPIO_B_RELAY_IN2",
+      "fromModule": "relays",
+      "fromPort": "IN2",
+      "toModule": "mcu",
+      "toPort": "GPIO_B",
+      "netName": "RELAY_IN2",
+      "bus": "relay",
+      "netclass": "RELAY_CTRL",
+      "widthMm": 0.2,
+      "dslLine": 27
+    },
+    {
+      "id": "c_relays_IN3_mcu_GPIO_B_RELAY_IN3",
+      "fromModule": "relays",
+      "fromPort": "IN3",
+      "toModule": "mcu",
+      "toPort": "GPIO_B",
+      "netName": "RELAY_IN3",
+      "bus": "relay",
+      "netclass": "RELAY_CTRL",
+      "widthMm": 0.2,
+      "dslLine": 27
+    },
+    {
+      "id": "c_relays_IN4_mcu_GPIO_B_RELAY_IN4",
+      "fromModule": "relays",
+      "fromPort": "IN4",
+      "toModule": "mcu",
+      "toPort": "GPIO_B",
+      "netName": "RELAY_IN4",
+      "bus": "relay",
+      "netclass": "RELAY_CTRL",
+      "widthMm": 0.2,
+      "dslLine": 27
+    },
+    {
+      "id": "pwr3v3_power_mcu_VDD_3V3",
+      "fromModule": "power",
+      "fromPort": "Vout_3V3",
+      "toModule": "mcu",
+      "toPort": "VDD_3V3",
+      "netName": "VDD_3V3",
+      "bus": "power",
+      "netclass": "PWR_3V3",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "gnd_power_mcu_VSS",
+      "fromModule": "power",
+      "fromPort": "GND",
+      "toModule": "mcu",
+      "toPort": "VSS",
+      "netName": "GND",
+      "bus": "gnd",
+      "netclass": "PWR_GND",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "pwr3v3_power_eth_3V3",
+      "fromModule": "power",
+      "fromPort": "Vout_3V3",
+      "toModule": "eth",
+      "toPort": "3V3",
+      "netName": "VDD_3V3",
+      "bus": "power",
+      "netclass": "PWR_3V3",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "gnd_power_eth_GND",
+      "fromModule": "power",
+      "fromPort": "GND",
+      "toModule": "eth",
+      "toPort": "GND",
+      "netName": "GND",
+      "bus": "gnd",
+      "netclass": "PWR_GND",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "pwr3v3_power_rs485_VCC",
+      "fromModule": "power",
+      "fromPort": "Vout_3V3",
+      "toModule": "rs485",
+      "toPort": "VCC",
+      "netName": "VDD_3V3",
+      "bus": "power",
+      "netclass": "PWR_3V3",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "gnd_power_rs485_GND",
+      "fromModule": "power",
+      "fromPort": "GND",
+      "toModule": "rs485",
+      "toPort": "GND",
+      "netName": "GND",
+      "bus": "gnd",
+      "netclass": "PWR_GND",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "pwr5v_power_relays_VCC",
+      "fromModule": "power",
+      "fromPort": "Vout_5V",
+      "toModule": "relays",
+      "toPort": "VCC",
+      "netName": "+5V",
+      "bus": "power",
+      "netclass": "PWR_5V",
+      "widthMm": 0.8,
+      "critical": true
+    },
+    {
+      "id": "gnd_power_relays_GND",
+      "fromModule": "power",
+      "fromPort": "GND",
+      "toModule": "relays",
+      "toPort": "GND",
+      "netName": "GND",
+      "bus": "gnd",
+      "netclass": "PWR_GND",
+      "widthMm": 0.8,
+      "critical": true
+    }
+  ]
+}
