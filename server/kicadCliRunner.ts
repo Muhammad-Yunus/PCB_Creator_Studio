@@ -164,10 +164,11 @@ function runStep(
     const e = err as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string };
     const stderr = e.stderr ? String(e.stderr).trim() : '';
     const stdout = e.stdout ? String(e.stdout).trim() : '';
+    const combined = [stderr, stdout].filter(Boolean).join('\n');
     return {
       ok: false,
       stdout,
-      stderr: stderr || e.message || `${label} failed with non-zero exit code`,
+      stderr: combined || e.message || `${label} failed with non-zero exit code`,
     };
   }
 }

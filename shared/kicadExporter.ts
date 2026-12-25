@@ -86,11 +86,12 @@ function instantiateRealFootprint(
   // Rewrite top-level header (footprint "name" ... or module "name" ...)
   text = text.replace(/^\(\s*(?:footprint|module)\s+(?:"[^"]*"|[^\s)]+)/, `(footprint "${footprintId}"`);
 
-  // Strip top-level (version ...) / (generator ...) / (generator_version ...) if embedded inside standalone .kicad_mod
+  // Strip standalone file-level header tokens not valid inside an embedded (footprint ...)
   text = text
     .replace(/\(\s*version\s+[^\s)]+\s*\)/g, '')
     .replace(/\(\s*generator\s+"[^"]*"\s*\)/g, '')
-    .replace(/\(\s*generator_version\s+"[^"]*"\s*\)/g, '');
+    .replace(/\(\s*generator_version\s+"[^"]*"\s*\)/g, '')
+    .replace(/\(\s*embedded_fonts\s+(?:yes|no)\s*\)/g, '');
 
   // Update Reference & Value (KiCad 6-10 property syntax + legacy fp_text syntax)
   text = text.replace(
@@ -312,10 +313,15 @@ ${schLabels.join('\n')}
     })
     .join('\n');
 
+  const newUuid = () =>
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `00000000-0000-4000-8000-${Math.random().toString(16).slice(2, 14).padEnd(12, '0')}`;
+
   const slotLines = layout.isolationSlots
     .map(
       (s) =>
-        `  (gr_rect (start ${fmt(s.xMm)} ${fmt(s.yMm)}) (end ${fmt(s.xMm + s.wMm)} ${fmt(s.yMm + s.hMm)}) (stroke (width 0.15) (type default)) (layer "Edge.Cuts"))`
+        `  (gr_rect (start ${fmt(s.xMm)} ${fmt(s.yMm)}) (end ${fmt(s.xMm + s.wMm)} ${fmt(s.yMm + s.hMm)}) (stroke (width 0.15) (type default)) (fill none) (layer "Edge.Cuts") (uuid "${newUuid()}"))`
     )
     .join('\n');
 
@@ -333,7 +339,7 @@ ${schLabels.join('\n')}
             instantiateRealFootprint(mhAsset.rawMod, mhId, hx, hy, `H${idx + 1}`, 'M3', {})
           )
           .join('\n')
-      : '  ;; Mounting holes disabled';
+      : '';
 
   const segmentLines: string[] = [];
   for (const tr of layout.routedTracks) {
@@ -343,7 +349,7 @@ ${schLabels.join('\n')}
       const p1 = tr.points[i];
       if (Math.abs(p0.x - p1.x) < 0.01 && Math.abs(p0.y - p1.y) < 0.01) continue;
       segmentLines.push(
-        `  (segment (start ${fmt(p0.x)} ${fmt(p0.y)}) (end ${fmt(p1.x)} ${fmt(p1.y)}) (width ${fmt(tr.widthMm)}) (layer "${tr.layer}") (net ${nid})${tr.locked ? ' (locked)' : ''})`
+        `  (segment (start ${fmt(p0.x)} ${fmt(p0.y)}) (end ${fmt(p1.x)} ${fmt(p1.y)}) (width ${fmt(tr.widthMm)}) (layer "${tr.layer}") (net ${nid})${tr.locked ? ' (locked)' : ''} (uuid "${newUuid()}"))`
       );
     }
   }
@@ -351,50 +357,68 @@ ${schLabels.join('\n')}
   const viaLines = layout.vias
     .map((v) => {
       const nid = netIndex.get(v.netName) ?? 0;
-      return `  (via (at ${fmt(v.xMm)} ${fmt(v.yMm)}) (size ${fmt(v.diameterMm)}) (drill ${fmt(v.drillMm)}) (layers "F.Cu" "B.Cu") (net ${nid}))`;
+      return `  (via (at ${fmt(v.xMm)} ${fmt(v.yMm)}) (size ${fmt(v.diameterMm)}) (drill ${fmt(v.drillMm)}) (layers "F.Cu" "B.Cu") (net ${nid}) (uuid "${newUuid()}"))`;
     })
     .join('\n');
 
   const gndNetId = netIndex.get('GND') ?? 0;
   const pourStartX = layout.isolationSlots.length > 0 ? layout.isolationSlots[0].xMm + layout.isolationSlots[0].wMm + 1 : 1;
 
-  const pcbContent = `(kicad_pcb (version 20241229) (generator "pcb-creator-studio-ir") (generator_version "${genVer}")
+  const zoneBlock =
+    board.gndPour && gndNetId > 0
+      ? `  (zone (net ${gndNetId}) (net_name "GND") (layer "B.Cu") (uuid "${newUuid()}") (hatch edge 0.5)
+    (connect_pads (clearance 0.3))
+    (min_thickness 0.25)
+    (fill (thermal_gap 0.3) (thermal_bridge_width 0.35))
+    (polygon (pts (xy ${fmt(pourStartX)} 1.5) (xy ${fmt(W - 1.5)} 1.5) (xy ${fmt(W - 1.5)} ${fmt(H - 1.5)}) (xy ${fmt(pourStartX)} ${fmt(H - 1.5)})))
+  )`
+      : '';
+
+  const pcbSections = [
+    netLines.join('\n'),
+    `  (gr_rect (start 0 0) (end ${fmt(W)} ${fmt(H)}) (stroke (width 0.15) (type default)) (fill none) (layer "Edge.Cuts") (uuid "${newUuid()}"))`,
+    slotLines,
+    mountingHolesBlock,
+    footprintBlocks,
+    segmentLines.join('\n'),
+    viaLines,
+    zoneBlock,
+  ].filter(Boolean);
+
+  // Use frozen KiCad 8 schema (20240108) with the complete standard 20-layer table
+  // and ZERO ';' comments — KiCad 9/10 load 20240108 natively and reject ';' comments.
+  const pcbContent = `(kicad_pcb
+  (version 20240108)
+  (generator "pcb-creator-studio-ir")
+  (generator_version "${genVer}")
   (general (thickness 1.6))
   (paper "A4")
   (layers
     (0 "F.Cu" signal)
 ${board.layers === 4 ? '    (1 "In1.Cu" signal "GND")\n    (2 "In2.Cu" signal "PWR")\n' : ''}    (31 "B.Cu" signal)
+    (32 "B.Adhes" user "B.Adhesive")
+    (33 "F.Adhes" user "F.Adhesive")
+    (34 "B.Paste" user)
+    (35 "F.Paste" user)
     (36 "B.SilkS" user "B.Silkscreen")
     (37 "F.SilkS" user "F.Silkscreen")
+    (38 "B.Mask" user)
+    (39 "F.Mask" user)
+    (40 "Dwgs.User" user "User.Drawings")
+    (41 "Cmts.User" user "User.Comments")
+    (42 "Eco1.User" user "User.Eco1")
+    (43 "Eco2.User" user "User.Eco2")
     (44 "Edge.Cuts" user)
+    (45 "Margin" user)
+    (46 "B.CrtYd" user "B.Courtyard")
     (47 "F.CrtYd" user "F.Courtyard")
+    (48 "B.Fab" user)
     (49 "F.Fab" user)
   )
-${netLines.join('\n')}
-
-  ;; Board Outline (${W}mm x ${H}mm)
-  (gr_rect (start 0 0) (end ${W} ${H}) (stroke (width 0.15) (type default)) (layer "Edge.Cuts"))
-${slotLines}
-
-  ;; M3 Mounting Holes (corners=${board.mountingHoles})
-${mountingHolesBlock}
-
-${footprintBlocks}
-
-  ;; Routed Copper Segments (${segmentLines.length} segments)
-${segmentLines.join('\n')}
-
-  ;; Layer Transition Vias
-${viaLines}
-
-  ;; Ground Copper Pour Zone
-${
-  board.gndPour && gndNetId > 0
-    ? `  (zone (net ${gndNetId}) (net_name "GND") (layer "B.Cu")
-    (polygon (pts (xy ${fmt(pourStartX)} 1.5) (xy ${W - 1.5} 1.5) (xy ${W - 1.5} ${H - 1.5}) (xy ${fmt(pourStartX)} ${H - 1.5})))
-  )`
-    : '  ;; GND pour disabled'
-}
+  (setup
+    (pad_to_mask_clearance 0)
+  )
+${pcbSections.join('\n')}
 )
 `;
 
