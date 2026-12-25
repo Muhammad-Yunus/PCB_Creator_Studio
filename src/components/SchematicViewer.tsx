@@ -1,6 +1,11 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AlertCircle, Code2, Eye, Layers } from 'lucide-react';
 import type { KiCadBuildStatus } from '../../shared/types.ts';
+import {
+  CopyToClipboardButton,
+  ViewportControls,
+  useSvgViewport,
+} from './KiCadSvgViewport.tsx';
 
 interface SchematicViewerProps {
   projectSlug: string;
@@ -21,12 +26,31 @@ export const SchematicViewer: React.FC<SchematicViewerProps> = ({
   const [showSource, setShowSource] = useState(false);
   const { errors, schSvgAvailable, schSource, symbolDir, footprintDir } = kicadStatus;
   const hasErrors = errors.length > 0;
+  const showInteractiveSvg = !showSource && !hasErrors && schSvgAvailable;
+
+  const viewport = useSvgViewport(projectSlug);
+
+  const copyPayload = useMemo(() => {
+    if (schSource) return schSource;
+    if (hasErrors) {
+      return [
+        `project: ${projectSlug}`,
+        `symbolDir: ${symbolDir ?? 'NOT FOUND'}`,
+        `footprintDir: ${footprintDir ?? 'NOT FOUND'}`,
+        ...errors.map(
+          (e) =>
+            `${e.code}${e.module ? ` (${e.module})` : ''}${e.target ? ` · ${e.target}` : ''}: ${e.message}${e.hint ? `\n  ${e.hint}` : ''}`
+        ),
+      ].join('\n');
+    }
+    return null;
+  }, [schSource, hasErrors, projectSlug, symbolDir, footprintDir, errors]);
 
   return (
     <div className="relative flex flex-col h-full w-full overflow-hidden bg-white select-none">
-      {/* Minimal Toolbar */}
-      <div className="h-9 shrink-0 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-1.5">
+      {/* Toolbar */}
+      <div className="h-9 shrink-0 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2 text-[11px] overflow-x-auto">
+        <div className="flex items-center gap-1.5 shrink-0">
           <Layers className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           <button
             type="button"
@@ -58,17 +82,35 @@ export const SchematicViewer: React.FC<SchematicViewerProps> = ({
           </button>
         </div>
 
-        <span
-          className={`font-mono text-[10.5px] whitespace-nowrap hidden sm:inline ${
-            hasErrors ? 'text-red-700 font-semibold' : schSvgAvailable ? 'text-emerald-700' : 'text-slate-400'
-          }`}
-        >
-          {hasErrors
-            ? `${errors.length} error(s)`
-            : schSvgAvailable
-            ? 'Verified kicad-cli SVG'
-            : 'No render'}
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {showInteractiveSvg && (
+            <ViewportControls
+              zoom={viewport.zoom}
+              onPanLeft={viewport.panLeft}
+              onPanRight={viewport.panRight}
+              onZoomOut={viewport.zoomOut}
+              onZoomIn={viewport.zoomIn}
+              onReset={viewport.resetView}
+            />
+          )}
+
+          <CopyToClipboardButton
+            text={copyPayload}
+            label={schSource ? 'Copy .kicad_sch to clipboard' : 'Copy error details to clipboard'}
+          />
+
+          <span
+            className={`font-mono text-[10.5px] whitespace-nowrap hidden xl:inline ${
+              hasErrors ? 'text-red-700 font-semibold' : schSvgAvailable ? 'text-emerald-700' : 'text-slate-400'
+            }`}
+          >
+            {hasErrors
+              ? `${errors.length} error(s)`
+              : schSvgAvailable
+              ? 'Verified kicad-cli SVG'
+              : 'No render'}
+          </span>
+        </div>
       </div>
 
       {/* Content */}
@@ -137,11 +179,23 @@ export const SchematicViewer: React.FC<SchematicViewerProps> = ({
           </div>
         </div>
       ) : schSvgAvailable ? (
-        <div className="flex-1 overflow-auto bg-white flex items-center justify-center p-3 eda-scroll">
+        <div
+          ref={viewport.containerRef}
+          {...viewport.pointerHandlers}
+          className={`flex-1 overflow-hidden bg-slate-50 flex items-center justify-center p-3 touch-none ${
+            viewport.isDragging ? 'cursor-grabbing' : 'cursor-grab'
+          }`}
+          title="Scroll to zoom · Drag to pan · Double-click to reset"
+        >
           <img
             src={`/api/projects/${encodeURIComponent(projectSlug)}/render/schematic.svg?v=${encodeURIComponent(String(renderVersion))}`}
             alt={`${projectSlug} real kicad-cli schematic render`}
-            className="max-w-full max-h-full object-contain border border-slate-200"
+            draggable={false}
+            className="max-w-full max-h-full object-contain bg-white border border-slate-200 origin-center transition-transform duration-75"
+            style={{
+              transform: `translate(${viewport.pan.x}px, ${viewport.pan.y}px) scale(${viewport.zoom})`,
+              transitionProperty: viewport.isDragging ? 'none' : 'transform',
+            }}
           />
         </div>
       ) : (
