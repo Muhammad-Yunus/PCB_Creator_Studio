@@ -523,8 +523,15 @@ export default function App() {
       const built = await edaApi.buildProject(activeState.project.slug);
       applyLoadedState(built);
       const kErrCount = built.kicadStatus.errors.length;
+      const drcErrCount = built.pcbLayout.metrics.drcErrors + built.pcbLayout.metrics.dslErrors;
+      const unroutedCount = built.pcbLayout.metrics.unconnectedCount;
+      const warnCount = built.pcbLayout.metrics.drcWarnings + built.pcbLayout.metrics.ercWarnings;
       if (kErrCount > 0) {
         setStatusLine(`Build BLOCKED — ${kErrCount} real KiCad library/compatibility error(s)`);
+      } else if (drcErrCount > 0 || unroutedCount > 0) {
+        setStatusLine(`Build FAILED — ${drcErrCount} error(s), ${unroutedCount} unrouted net connection(s)`);
+      } else if (warnCount > 0) {
+        setStatusLine(`Real KiCad build PASSED (${warnCount} warning(s)) — projects/${built.project.slug}/build/*`);
       } else {
         setStatusLine(`Real KiCad build PASSED — verified projects/${built.project.slug}/build/*`);
       }

@@ -15,7 +15,7 @@
 import { MODULE_CIRCUITS, type SupportPartSpec } from './moduleCircuits.ts';
 import type { AtopileBuildIssue, AtopileFileEntry, CompiledIR } from './types.ts';
 
-export const ATOPILE_REQUIRED_SPEC = '^0.16.0';
+export const ATOPILE_REQUIRED_SPEC = '>=0.12.0';
 
 const ATO_KEYWORDS = new Set([
   'module',
@@ -782,7 +782,7 @@ export function validateAtoSyntaxBasic(
         code: 'ATO_YAML_MISSING_VERSION',
         severity: 'warning',
         file: relativePath,
-        message: 'ato.yaml is missing `requires-atopile: "^0.16.0"`.',
+        message: 'ato.yaml is missing `requires-atopile: ">=0.12.0"`.',
       });
     }
     if (!/^\s*builds\s*:/m.test(raw)) {

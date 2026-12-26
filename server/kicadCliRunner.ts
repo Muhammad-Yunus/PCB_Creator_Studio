@@ -207,8 +207,10 @@ export function runNativeKiCadCli(
   const messages: string[] = [`Using kicad-cli ${status.version || 'unknown'} (${bin})`];
   const errors: KiCadValidationIssue[] = [];
 
-  if (status.majorVersion !== null && status.majorVersion !== TARGET_KICAD_MAJOR) {
-    messages.push(`Warning: detected KiCad v${status.version} (target is KiCad ${TARGET_KICAD_MAJOR}).`);
+  if (status.majorVersion !== null && status.majorVersion < 9) {
+    messages.push(`Warning: detected KiCad v${status.version} (supported: KiCad 9/10).`);
+  } else if (status.majorVersion !== null && status.majorVersion !== TARGET_KICAD_MAJOR) {
+    messages.push(`KiCad v${status.version} verified (supported: KiCad 9/10).`);
   }
 
   const out: NativeKiCadBuildOutput = {

@@ -718,10 +718,21 @@ export function runProjectBuild(slug: string): ProjectFullState {
     );
   }
   const atoStatus = runAtopileBuild(dir, safeSlug, 'default');
+  const atoVerLabel = atoStatus.version ? ` v${atoStatus.version}` : '';
   if (atoStatus.status === 'passed') {
-    logBoth('success', `[atopile] Host \`ato build\` PASSED in ${atoStatus.durationMs}ms (${atoStatus.artifacts.length} artifact(s)).`);
+    logBoth('success', `[atopile] Host \`ato${atoVerLabel} build\` PASSED in ${atoStatus.durationMs}ms (${atoStatus.artifacts.length} artifact(s)).`);
   } else if (atoStatus.status === 'failed') {
-    logBoth('warn', `[atopile] Host \`ato build\` exited with code ${atoStatus.exitCode} (${atoStatus.issues.length} issue(s)); continuing strict KiCad check.`);
+    logBoth('warn', `[atopile] Host \`ato${atoVerLabel} build\` exited with code ${atoStatus.exitCode} (${atoStatus.issues.length} issue(s)); continuing strict KiCad check.`);
+    const detailLines = atoStatus.issues.slice(0, 3).map((iss) => {
+      const loc = iss.file ? `${iss.file}${iss.line ? `:${iss.line}` : ''}: ` : '';
+      return `${loc}${iss.message}`;
+    });
+    if (detailLines.length === 0 && atoStatus.stderrTail) {
+      detailLines.push(atoStatus.stderrTail.split(/\r?\n/).find((l) => l.trim()) || atoStatus.stderrTail.slice(0, 220));
+    }
+    for (const d of detailLines) {
+      logBoth('warn', `[atopile]   ${d}`);
+    }
   } else {
     logBoth('info', `[atopile] Host \`ato\` CLI not installed (files ready on disk). Continuing strict KiCad check.`);
   }
@@ -778,6 +789,15 @@ export function runProjectBuild(slug: string): ProjectFullState {
     realPcbLayout.metrics.unconnectedCount === 0 && realPcbLayout.metrics.drcErrors === 0 ? 'info' : 'warn',
     `[Real PCB Engine] Placed ${realPcbLayout.metrics.componentCount} footprints (0 fake coords), routed ${realPcbLayout.metrics.routedNets}/${realPcbLayout.metrics.totalNets} nets (${realPcbLayout.metrics.totalTrackLengthMm}mm copper, ${realPcbLayout.vias.length} vias, ${realPcbLayout.metrics.unconnectedCount} unrouted, ${realPcbLayout.metrics.drcErrors} DRC error(s)).`
   );
+  if (realPcbLayout.metrics.drcErrors > 0 || realPcbLayout.metrics.unconnectedCount > 0) {
+    const drcErrIssues = realPcbLayout.issues.filter((i) => i.severity === 'error' && i.source === 'DRC');
+    for (const iss of drcErrIssues.slice(0, 10)) {
+      logBoth('error', `[DRC:${iss.code}] ${iss.message}`);
+    }
+    if (drcErrIssues.length > 10) {
+      logBoth('error', `[DRC] ...and ${drcErrIssues.length - 10} more DRC error(s). See Problems tab for full list.`);
+    }
+  }
 
   const artifacts = generateStrictKiCadArtifacts(compiled, realPcbLayout, resolved, kicadCli.majorVersion);
   fs.writeFileSync(resolveSafePath(buildDir, `${safeSlug}.kicad_sch`), artifacts.schContent, 'utf8');
