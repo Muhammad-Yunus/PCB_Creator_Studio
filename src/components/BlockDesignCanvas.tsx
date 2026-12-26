@@ -28,6 +28,8 @@ interface BlockDesignCanvasProps {
   onAddModule: (def: ModuleLibraryDef) => void;
   onRemoveModule: (id: string) => void;
   onToggleConnectionBus: (fromMod: string, toMod: string, bus: BusType) => void;
+  onConnectPorts?: (fromMod: string, fromPort: string, toMod: string, toPort: string) => void;
+  onQuickWireModule?: (moduleId: string) => void;
   onHighlightBus: (bus: BusType | null) => void;
   onUpdateModuleConstraint: (
     moduleId: string,
@@ -165,6 +167,8 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
   onAddModule,
   onRemoveModule,
   onToggleConnectionBus,
+  onConnectPorts,
+  onQuickWireModule,
   onHighlightBus,
   onUpdateModuleConstraint,
 }) => {
@@ -172,7 +176,16 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
   const [zoom, setZoom] = useState(100);
   const [searchQuery, setSearchQuery] = useState('');
   const [addOpen, setAddOpen] = useState(false);
+  const [pendingWire, setPendingWire] = useState<{
+    modId: string;
+    portId: string;
+    bus: BusType;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [cursorSvg, setCursorSvg] = useState<{ x: number; y: number } | null>(null);
   const [dragPos, setDragPos] = useState<{ id: string; x: number; y: number } | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
   const dragOriginRef = useRef<{
     id: string;
     startClientX: number;
@@ -181,12 +194,33 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
     origY: number;
   } | null>(null);
 
+  React.useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPendingWire(null);
+        setCursorSvg(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const modules = compiled.modules.map((m) =>
     dragPos && dragPos.id === m.id ? { ...m, x: dragPos.x, y: dragPos.y } : m
   );
   const selectedMod = modules.find((m) => m.id === selectedBlockId) ?? null;
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (pendingWire && svgRef.current) {
+      const pt = svgRef.current.createSVGPoint();
+      pt.x = e.clientX;
+      pt.y = e.clientY;
+      const ctm = svgRef.current.getScreenCTM();
+      if (ctm) {
+        const local = pt.matrixTransform(ctm.inverse());
+        setCursorSvg({ x: snap16(local.x), y: snap16(local.y) });
+      }
+    }
     const o = dragOriginRef.current;
     if (!o) return;
     const scale = zoom / 100;
@@ -279,7 +313,10 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
           <div className="flex items-center border border-slate-200 bg-slate-50 p-0.5">
             <button
               type="button"
-              onClick={() => setTool('select')}
+              onClick={() => {
+                setTool('select');
+                setPendingWire(null);
+              }}
               className={`h-6 px-2 flex items-center gap-1 text-[11px] font-medium ${
                 tool === 'select' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -289,18 +326,24 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setTool('wire')}
+              onClick={() => {
+                setTool('wire');
+                setPendingWire(null);
+              }}
               className={`h-6 px-2 flex items-center gap-1 text-[11px] font-medium ${
                 tool === 'wire' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
-              title="Click a wire to remove/toggle its connection in DSL"
+              title="Click two module ports to connect them, or click an existing wire to disconnect"
             >
               <GitBranch className="w-3 h-3" />
-              <span>Disconnect</span>
+              <span>Wire</span>
             </button>
             <button
               type="button"
-              onClick={() => setTool('probe')}
+              onClick={() => {
+                setTool('probe');
+                setPendingWire(null);
+              }}
               className={`h-6 px-2 flex items-center gap-1 text-[11px] font-medium ${
                 tool === 'probe' ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -387,6 +430,7 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
           </div>
         ) : (
           <svg
+            ref={svgRef}
             viewBox={`${viewX} ${viewY} ${viewW} ${viewH}`}
             className="w-full h-full min-w-[600px] min-h-[540px] block"
             style={{ transform: `scale(${zoom / 100})`, transformOrigin: 'top left' }}
@@ -395,6 +439,10 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
             onPointerLeave={handlePointerUp}
             onClick={() => {
               onSelectBlock(null);
+              if (pendingWire) {
+                setPendingWire(null);
+                setCursorSvg(null);
+              }
               if (tool === 'probe') onHighlightBus(null);
             }}
           >
@@ -456,6 +504,18 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
                   />
                 );
               })}
+
+              {/* Live preview wire while interactively connecting port A -> port B */}
+              {pendingWire && cursorSvg && (
+                <path
+                  d={`M ${pendingWire.x} ${pendingWire.y} L ${cursorSvg.x} ${pendingWire.y} L ${cursorSvg.x} ${cursorSvg.y}`}
+                  fill="none"
+                  stroke={BUS_COLOR[pendingWire.bus] || '#2563EB'}
+                  strokeWidth="2"
+                  strokeDasharray="5 3"
+                  pointerEvents="none"
+                />
+              )}
             </g>
 
             {/* Module Blocks */}
@@ -541,14 +601,72 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
                       const isLeft = port.side === 'left';
                       const px = isLeft ? 0 : mod.def.canvasWidth;
                       const pc = BUS_COLOR[port.bus] || '#475569';
+                      const isPendingStart =
+                        pendingWire?.modId === mod.id && pendingWire?.portId === port.id;
+                      const isCompatibleTarget =
+                        tool === 'wire' &&
+                        pendingWire !== null &&
+                        pendingWire.modId !== mod.id &&
+                        port.bus === pendingWire.bus &&
+                        port.bus !== 'power' &&
+                        port.bus !== 'gnd';
+                      const absPortX = mod.x + px;
+                      const absPortY = mod.y + port.offsetY;
                       return (
-                        <g key={port.id}>
+                        <g
+                          key={port.id}
+                          className={tool === 'wire' ? 'cursor-crosshair' : undefined}
+                          onClick={(e) => {
+                            if (tool !== 'wire') return;
+                            e.stopPropagation();
+                            if (!pendingWire) {
+                              setPendingWire({
+                                modId: mod.id,
+                                portId: port.id,
+                                bus: port.bus,
+                                x: absPortX,
+                                y: absPortY,
+                              });
+                              setCursorSvg({ x: absPortX, y: absPortY });
+                            } else if (
+                              pendingWire.modId === mod.id &&
+                              pendingWire.portId === port.id
+                            ) {
+                              setPendingWire(null);
+                              setCursorSvg(null);
+                            } else if (pendingWire.modId !== mod.id) {
+                              onConnectPorts?.(
+                                pendingWire.modId,
+                                pendingWire.portId,
+                                mod.id,
+                                port.id
+                              );
+                              setPendingWire(null);
+                              setCursorSvg(null);
+                            }
+                          }}
+                        >
+                          {/* Larger transparent hit target for easier clicking in Wire mode */}
+                          {tool === 'wire' && (
+                            <circle cx={px} cy={port.offsetY} r="9" fill="transparent" />
+                          )}
+                          {(isPendingStart || isCompatibleTarget) && (
+                            <circle
+                              cx={px}
+                              cy={port.offsetY}
+                              r="6.5"
+                              fill="none"
+                              stroke={isPendingStart ? '#0F172A' : pc}
+                              strokeWidth="1.5"
+                              strokeDasharray={isCompatibleTarget ? '2 2' : undefined}
+                            />
+                          )}
                           <rect
                             x={isLeft ? -3.5 : px - 3.5}
                             y={port.offsetY - 3.5}
                             width={7}
                             height={7}
-                            fill="#FFFFFF"
+                            fill={isPendingStart ? pc : isCompatibleTarget ? '#DBEAFE' : '#FFFFFF'}
                             stroke={pc}
                             strokeWidth="1.2"
                           />
@@ -682,14 +800,29 @@ export const BlockDesignCanvas: React.FC<BlockDesignCanvasProps> = ({
                 </div>
               )}
 
-              <div className="pt-1.5 border-t border-slate-100 flex justify-end">
+              <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                {onQuickWireModule &&
+                selectedMod.typeKey !== 'stm32f103.BluePillCore' &&
+                selectedMod.typeKey !== 'PowerSupply_24V_3V3' ? (
+                  <button
+                    type="button"
+                    onClick={() => onQuickWireModule(selectedMod.id)}
+                    className="h-6 px-2 text-[11px] text-blue-700 hover:bg-blue-50 border border-blue-200 flex items-center gap-1"
+                    title="Auto-connect this module's standard bus to the MCU"
+                  >
+                    <GitBranch className="w-3 h-3" />
+                    <span>Auto-wire MCU</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
                 <button
                   type="button"
                   onClick={() => onRemoveModule(selectedMod.id)}
                   className="h-6 px-2 text-[11px] text-red-700 hover:bg-red-50 border border-red-200 flex items-center gap-1"
                 >
                   <Trash2 className="w-3 h-3" />
-                  <span>Remove from DSL</span>
+                  <span>Remove</span>
                 </button>
               </div>
             </div>

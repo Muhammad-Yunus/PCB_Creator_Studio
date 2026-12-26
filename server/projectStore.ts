@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 import {
+  emitAtopileProject,
+  isAllowedAtoRelativePath,
+  validateAtoSyntaxBasic,
+} from '../shared/atopileEmitter.ts';
+import {
   DEFAULT_BLANK_DSL,
   DEFAULT_GATEWAY_DSL,
   DEFAULT_INDUSTRIAL_DSL,
@@ -10,12 +15,17 @@ import {
 import { generateStrictKiCadArtifacts } from '../shared/kicadExporter.ts';
 import { solvePcbFromIR } from '../shared/pcbSolver.ts';
 import type {
+  AtopileBuildIssue,
+  AtopileBuildStatus,
+  AtopileFileEntry,
+  CompiledIR,
   KiCadBuildStatus,
   KiCadValidationIssue,
   ProjectFileEntry,
   ProjectFullState,
   ProjectSummary,
 } from '../shared/types.ts';
+import { readAtopileStatus, runAtopileAdd, runAtopileBuild } from './atopileRunner.ts';
 import {
   dbDeleteProject,
   dbGetBuildRuns,
@@ -223,7 +233,113 @@ function writeProjectSources(
     'utf8'
   );
 
-  return { compiled, pcbLayout, buildDir };
+  const { preservedOverrides } = writeAtopileFilesToDisk(dir, compiled, false);
+
+  return { compiled, pcbLayout, buildDir, preservedOverrides };
+}
+
+const ATO_OVERRIDES_FILE = '.ato_overrides.json';
+
+function readAtoOverrides(dir: string): Set<string> {
+  const file = path.join(dir, ATO_OVERRIDES_FILE);
+  if (!fs.existsSync(file)) return new Set();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((p): p is string => typeof p === 'string' && isAllowedAtoRelativePath(p)));
+    }
+  } catch {
+    // ignore corrupt tracker file
+  }
+  return new Set();
+}
+
+function writeAtoOverrides(dir: string, overrides: Set<string>): void {
+  const file = path.join(dir, ATO_OVERRIDES_FILE);
+  if (overrides.size === 0) {
+    try {
+      if (fs.existsSync(file)) fs.rmSync(file, { force: true });
+    } catch {
+      // ignore unlink error
+    }
+    return;
+  }
+  fs.writeFileSync(file, JSON.stringify(Array.from(overrides).sort(), null, 2) + '\n', 'utf8');
+}
+
+function writeAtopileFilesToDisk(
+  dir: string,
+  compiled: CompiledIR,
+  forceOverwrite = false
+): { files: AtopileFileEntry[]; preservedOverrides: string[] } {
+  const files = emitAtopileProject(compiled);
+  const modulesDir = resolveSafePath(dir, 'modules');
+  fs.mkdirSync(modulesDir, { recursive: true });
+  const overrides = forceOverwrite ? new Set<string>() : readAtoOverrides(dir);
+  const preservedOverrides: string[] = [];
+
+  for (const f of files) {
+    const target = resolveSafePath(dir, f.path);
+    if (!forceOverwrite && overrides.has(f.path) && fs.existsSync(target)) {
+      preservedOverrides.push(f.path);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, f.content, 'utf8');
+  }
+  if (forceOverwrite) {
+    writeAtoOverrides(dir, new Set());
+  }
+  return { files, preservedOverrides };
+}
+
+function readAtopileFiles(dir: string, compiled: CompiledIR): AtopileFileEntry[] {
+  const atoYamlPath = resolveSafePath(dir, 'ato.yaml');
+  const mainAtoPath = resolveSafePath(dir, 'main.ato');
+  const interfacesPath = resolveSafePath(dir, 'modules', 'interfaces.ato');
+  // Migration safeguard: auto-emit valid atopile ^0.16.0 files for pre-existing projects
+  // or legacy files generated with reversed `from "..." import ...` syntax.
+  const mainHasReversedImport =
+    fs.existsSync(mainAtoPath) &&
+    /^\s*from\s+["']modules\//m.test(fs.readFileSync(mainAtoPath, 'utf8'));
+  if (!fs.existsSync(atoYamlPath) || !fs.existsSync(mainAtoPath) || !fs.existsSync(interfacesPath) || mainHasReversedImport) {
+    writeAtopileFilesToDisk(dir, compiled);
+  }
+
+  const entries: AtopileFileEntry[] = [];
+  if (fs.existsSync(atoYamlPath)) {
+    entries.push({
+      path: 'ato.yaml',
+      kind: 'yaml',
+      content: fs.readFileSync(atoYamlPath, 'utf8'),
+    });
+  }
+  if (fs.existsSync(mainAtoPath)) {
+    entries.push({
+      path: 'main.ato',
+      kind: 'main',
+      content: fs.readFileSync(mainAtoPath, 'utf8'),
+    });
+  }
+
+  const modulesDir = resolveSafePath(dir, 'modules');
+  if (fs.existsSync(modulesDir)) {
+    const modFiles = fs
+      .readdirSync(modulesDir, { withFileTypes: true })
+      .filter((d) => d.isFile() && d.name.endsWith('.ato'))
+      .map((d) => d.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const mf of modFiles) {
+      const rel = `modules/${mf}`;
+      if (!isAllowedAtoRelativePath(rel)) continue;
+      entries.push({
+        path: rel,
+        kind: 'module',
+        content: fs.readFileSync(resolveSafePath(dir, rel), 'utf8'),
+      });
+    }
+  }
+  return entries;
 }
 
 export function listProjectFiles(slug: string): ProjectFileEntry[] {
@@ -378,6 +494,9 @@ export function getProjectFullState(slug: string): ProjectFullState {
   const compiled = compileDslToIR(dslCode, safeSlug, row.target_mcu, pinLocks);
   const pcbLayout = solvePcbFromIR(compiled);
 
+  const atopileFiles = readAtopileFiles(dir, compiled);
+  const atopileStatus = readAtopileStatus(dir);
+
   return {
     project: {
       slug: row.slug,
@@ -400,7 +519,126 @@ export function getProjectFullState(slug: string): ProjectFullState {
     buildRuns: dbGetBuildRuns(safeSlug, 20),
     pinLocks,
     kicadStatus: readKiCadStatus(safeSlug),
+    atopileFiles,
+    atopileStatus,
   };
+}
+
+export function saveProjectAtoFile(
+  slug: string,
+  relativePath: string,
+  content: string,
+  logNote?: string
+): { state: ProjectFullState; issues: AtopileBuildIssue[] } {
+  const safeSlug = sanitizeSlug(slug);
+  const row = dbGetProject(safeSlug);
+  if (!row) throw new Error(`Project "${safeSlug}" not found.`);
+
+  const cleanPath = String(relativePath || '').trim().replace(/^\/+/, '');
+  if (!isAllowedAtoRelativePath(cleanPath)) {
+    throw new Error('Invalid atopile file path. Only ato.yaml, main.ato, or modules/<name>.ato are editable.');
+  }
+  if (typeof content !== 'string' || content.length > 200_000) {
+    throw new Error('Invalid atopile file payload size.');
+  }
+
+  const issues = validateAtoSyntaxBasic(cleanPath, content);
+  const fatal = issues.find((i) => i.code === 'ATO_NULL_BYTE' || i.code === 'ATO_EMPTY_FILE');
+  if (fatal) {
+    throw new Error(fatal.message);
+  }
+
+  const dir = getProjectDir(safeSlug);
+  const target = resolveSafePath(dir, cleanPath);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, 'utf8');
+
+  // Track user/AI/datasheet edits so canvas drags & DSL saves never silently clobber them
+  const overrides = readAtoOverrides(dir);
+  overrides.add(cleanPath);
+  writeAtoOverrides(dir, overrides);
+
+  const msg = logNote || `Saved atopile file ${cleanPath} (protected from canvas overwrite)${issues.length > 0 ? ` (${issues.length} syntax note(s))` : ''}.`;
+  dbInsertLog(safeSlug, 'output', issues.some((i) => i.severity === 'error') ? 'warn' : 'info', msg);
+  appendBuildLogFile(safeSlug, msg);
+
+  return { state: getProjectFullState(safeSlug), issues };
+}
+
+export function resyncAtopileFromCanvas(slug: string): ProjectFullState {
+  const safeSlug = sanitizeSlug(slug);
+  const row = dbGetProject(safeSlug);
+  if (!row) throw new Error(`Project "${safeSlug}" not found.`);
+  const dir = getProjectDir(safeSlug);
+  const dslCode = fs.readFileSync(resolveSafePath(dir, `${safeSlug}.py`), 'utf8');
+  const pinLocks = dbGetPinLocks(safeSlug);
+  const compiled = compileDslToIR(dslCode, safeSlug, row.target_mcu, pinLocks);
+
+  writeAtopileFilesToDisk(dir, compiled, true);
+  const msg = `[atopile] Force re-synced ato.yaml, main.ato, and modules/*.ato from ${safeSlug}.py (cleared .ato overrides).`;
+  dbInsertLog(safeSlug, 'terminal', 'info', msg);
+  dbInsertLog(safeSlug, 'output', 'info', msg);
+  appendBuildLogFile(safeSlug, msg);
+
+  return getProjectFullState(safeSlug);
+}
+
+export function runProjectAtoBuild(
+  slug: string,
+  target = 'default'
+): { atopileStatus: AtopileBuildStatus; state: ProjectFullState } {
+  const safeSlug = sanitizeSlug(slug);
+  const row = dbGetProject(safeSlug);
+  if (!row) throw new Error(`Project "${safeSlug}" not found.`);
+
+  const dir = getProjectDir(safeSlug);
+  const dslPath = resolveSafePath(dir, `${safeSlug}.py`);
+  const dslCode = fs.readFileSync(dslPath, 'utf8');
+  const pinLocks = dbGetPinLocks(safeSlug);
+  const compiled = compileDslToIR(dslCode, safeSlug, row.target_mcu, pinLocks);
+
+  // Guarantee ato.yaml + main.ato exist without overwriting user-edited .ato files
+  readAtopileFiles(dir, compiled);
+
+  const logBoth = (lvl: 'info' | 'success' | 'warn' | 'error' | 'cmd', txt: string) => {
+    dbInsertLog(safeSlug, 'terminal', lvl, txt);
+    dbInsertLog(safeSlug, 'output', lvl, txt);
+    appendBuildLogFile(safeSlug, txt);
+  };
+
+  logBoth('cmd', `[atopile] Running host \`ato build${target !== 'default' ? ` -b ${target}` : ''}\` in projects/${safeSlug}/...`);
+  const atopileStatus = runAtopileBuild(dir, safeSlug, target);
+
+  if (atopileStatus.status === 'missing_cli') {
+    logBoth('warn', `[atopile] Host \`ato\` CLI not installed. Generated ato.yaml/main.ato/modules/*.ato are ready for local execution (${atopileStatus.installHint}).`);
+  } else if (atopileStatus.status === 'passed') {
+    logBoth('success', `[atopile] \`ato build\` PASSED in ${atopileStatus.durationMs}ms (v${atopileStatus.version ?? 'unknown'}, ${atopileStatus.artifacts.length} artifact(s)).`);
+  } else {
+    logBoth('error', `[atopile] \`ato build\` FAILED (exit=${atopileStatus.exitCode}, ${atopileStatus.issues.length} issue(s)).`);
+    for (const iss of atopileStatus.issues.slice(0, 10)) {
+      logBoth(iss.severity === 'error' ? 'error' : 'warn', `[${iss.code}] ${iss.message}`);
+    }
+  }
+
+  return { atopileStatus, state: getProjectFullState(safeSlug) };
+}
+
+export function addAtopilePackage(
+  slug: string,
+  packageSpec: string
+): { result: import('../shared/types.ts').AtoAddResult; state: ProjectFullState } {
+  const safeSlug = sanitizeSlug(slug);
+  const row = dbGetProject(safeSlug);
+  if (!row) throw new Error(`Project "${safeSlug}" not found.`);
+  const dir = getProjectDir(safeSlug);
+
+  const result = runAtopileAdd(dir, packageSpec);
+  const level = result.ok ? 'success' : result.installed ? 'error' : 'warn';
+  dbInsertLog(safeSlug, 'terminal', level, `[ato add] ${result.message}`);
+  dbInsertLog(safeSlug, 'output', level, `[ato add] ${result.message}`);
+  appendBuildLogFile(safeSlug, `[ato add] ${result.message}`);
+
+  return { result, state: getProjectFullState(safeSlug) };
 }
 
 export function saveProjectDsl(
@@ -457,7 +695,7 @@ export function runProjectBuild(slug: string): ProjectFullState {
 
   const dir = getProjectDir(safeSlug);
   const dslCode = fs.readFileSync(resolveSafePath(dir, `${safeSlug}.py`), 'utf8');
-  const { compiled, pcbLayout, buildDir } = writeProjectSources(
+  const { compiled, pcbLayout, buildDir, preservedOverrides } = writeProjectSources(
     safeSlug,
     { name: row.name, description: row.description, targetMcu: row.target_mcu },
     dslCode
@@ -473,6 +711,20 @@ export function runProjectBuild(slug: string): ProjectFullState {
   };
 
   logBoth('cmd', `[Stage 1/3] Parsed ${safeSlug}.py -> ${compiled.modules.length} module(s), ${pcbLayout.metrics.totalNets} net(s).`);
+  if (preservedOverrides.length > 0) {
+    logBoth(
+      'warn',
+      `[Sync Notice] Preserved custom .ato override(s): ${preservedOverrides.join(', ')}. KiCad build in browser uses ${safeSlug}.py; run host \`ato build\` to compile custom .ato overrides directly.`
+    );
+  }
+  const atoStatus = runAtopileBuild(dir, safeSlug, 'default');
+  if (atoStatus.status === 'passed') {
+    logBoth('success', `[atopile] Host \`ato build\` PASSED in ${atoStatus.durationMs}ms (${atoStatus.artifacts.length} artifact(s)).`);
+  } else if (atoStatus.status === 'failed') {
+    logBoth('warn', `[atopile] Host \`ato build\` exited with code ${atoStatus.exitCode} (${atoStatus.issues.length} issue(s)); continuing strict KiCad check.`);
+  } else {
+    logBoth('info', `[atopile] Host \`ato\` CLI not installed (files ready on disk). Continuing strict KiCad check.`);
+  }
   logBoth(
     resolved.ok ? 'info' : 'error',
     `[Stage 2/3] Strict KiCad library check: symbols=${resolved.symbolDir ?? 'NOT FOUND'}, footprints=${resolved.footprintDir ?? 'NOT FOUND'} -> ${resolved.ok ? 'PASS' : `${resolved.errors.length} ERROR(S)`}.`

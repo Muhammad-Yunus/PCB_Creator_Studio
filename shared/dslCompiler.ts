@@ -414,16 +414,41 @@ export function compileDslToIR(
       });
       continue;
     }
+    // Avoid duplicate identical connections regardless of endpoint order
+    const alreadyExists = connections.some(
+      (c) =>
+        (c.fromModule === dc.fromMod && c.fromPort === dc.fromPort && c.toModule === dc.toMod && c.toPort === dc.toPort) ||
+        (c.fromModule === dc.toMod && c.fromPort === dc.toPort && c.toModule === dc.fromMod && c.toPort === dc.fromPort)
+    );
+    if (alreadyExists) continue;
+
+    // Derive canonical net name from MCU / power rail side even when written reversed (e.g. mcu.I2C1_SCL.connect(env.SCL))
+    const canonicalFrom = fm.typeKey === 'stm32f103.BluePillCore' || fm.typeKey === 'PowerSupply_24V_3V3';
+    const canonicalTo = tm.typeKey === 'stm32f103.BluePillCore' || tm.typeKey === 'PowerSupply_24V_3V3';
+    const derivedNetName =
+      canonicalTo && !canonicalFrom
+        ? tp.netAlias || tp.id
+        : canonicalFrom && !canonicalTo
+        ? fp.netAlias || fp.id
+        : tp.netAlias || fp.netAlias || `${dc.toMod.toUpperCase()}_${dc.toPort}`;
+
+    // Normalize MCU/power endpoint as toModule so pin assignment mapping stays consistent
+    const normFromMod = canonicalFrom && !canonicalTo ? dc.toMod : dc.fromMod;
+    const normFromPort = canonicalFrom && !canonicalTo ? dc.toPort : dc.fromPort;
+    const normToMod = canonicalFrom && !canonicalTo ? dc.fromMod : dc.toMod;
+    const normToPort = canonicalFrom && !canonicalTo ? dc.fromPort : dc.toPort;
+    const normFromPortDef = canonicalFrom && !canonicalTo ? tp : fp;
+
     connections.push({
-      id: `c_${dc.fromMod}_${dc.fromPort}_${dc.toMod}_${dc.toPort}`,
-      fromModule: dc.fromMod,
-      fromPort: dc.fromPort,
-      toModule: dc.toMod,
-      toPort: dc.toPort,
-      netName: tp.netAlias || `${dc.toMod.toUpperCase()}_${dc.toPort}`,
-      bus: fp.bus,
-      netclass: fp.bus.toUpperCase(),
-      widthMm: fp.bus === 'power' || fp.bus === 'gnd' ? board.powerTrackMm : board.signalTrackMm,
+      id: `c_${normFromMod}_${normFromPort}_${normToMod}_${normToPort}`,
+      fromModule: normFromMod,
+      fromPort: normFromPort,
+      toModule: normToMod,
+      toPort: normToPort,
+      netName: derivedNetName,
+      bus: normFromPortDef.bus,
+      netclass: normFromPortDef.bus.toUpperCase(),
+      widthMm: normFromPortDef.bus === 'power' || normFromPortDef.bus === 'gnd' ? board.powerTrackMm : board.signalTrackMm,
       dslLine: dc.line,
     });
   }
@@ -600,6 +625,39 @@ export function compileDslToIR(
     });
   }
 
+  // Detect real bus contention when multiple peripheral modules share one Chip-Select (SPI1_NSS) or UART RX driver
+  const spiCsMods = new Set(
+    connections
+      .filter((c) => c.netName === 'SPI1_NSS' && c.fromModule !== mcuMod?.id)
+      .map((c) => c.fromModule)
+  );
+  if (spiCsMods.size > 1) {
+    diagnostics.push({
+      id: 'erc-spi-cs-conflict',
+      severity: 'error',
+      source: 'ERC',
+      code: 'SPI_CS_CONFLICT',
+      message: `Multiple modules share chip-select net SPI1_NSS (${Array.from(spiCsMods).join(', ')}). Each SPI slave needs a dedicated CS GPIO pin.`,
+      target: Array.from(spiCsMods).join(', '),
+    });
+  }
+
+  const uartRxMods = new Set(
+    connections
+      .filter((c) => c.netName === 'USART2_RX' && c.fromModule !== mcuMod?.id)
+      .map((c) => c.fromModule)
+  );
+  if (uartRxMods.size > 1) {
+    diagnostics.push({
+      id: 'erc-uart-rx-contention',
+      severity: 'error',
+      source: 'ERC',
+      code: 'UART_RX_CONTENTION',
+      message: `Multiple transceivers drive USART2_RX simultaneously (${Array.from(uartRxMods).join(', ')}). Disconnect one or assign a separate UART peripheral.`,
+      target: Array.from(uartRxMods).join(', '),
+    });
+  }
+
   if (relayConn.length > 0 && relayConn.length < 4) {
     diagnostics.push({
       id: 'erc-relay-partial',
@@ -709,13 +767,14 @@ export function serializeIRToDsl(compiled: CompiledIR): string {
     }
   }
 
-  // Direct non-power/non-alias connections
+  // Direct non-power/non-alias connections (deduplicated symmetrically)
   for (const c of connections) {
     if (c.bus === 'power' || c.bus === 'gnd') continue;
     const isInAlias = busAliases.some((ba) => ba.from.startsWith(`${c.fromModule}.`) && ba.to.startsWith(`${c.toModule}.`));
     if (isInAlias) continue;
     const stmt = `${c.fromModule}.${c.fromPort}.connect(${c.toModule}.${c.toPort})`;
-    if (!emittedPairs.has(stmt)) {
+    const revStmt = `${c.toModule}.${c.toPort}.connect(${c.fromModule}.${c.fromPort})`;
+    if (!emittedPairs.has(stmt) && !emittedPairs.has(revStmt)) {
       emittedPairs.add(stmt);
       lines.push(`    ${stmt}`);
     }

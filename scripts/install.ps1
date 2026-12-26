@@ -44,6 +44,7 @@ $Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
 $LogFile   = Join-Path $LogDir "install_$Timestamp.log"
 "" | Out-File -FilePath $LogFile -Encoding utf8
 
+$MinKiCadMajor    = 9
 $TargetKiCadMajor = 10
 $MinNodeMajor     = 22
 $TotalSteps       = 7
@@ -236,7 +237,9 @@ function Set-DotEnvVar {
     if ($null -eq $lines) { $lines = @() }
     $filtered = @($lines | Where-Object { $_ -notmatch "^$([regex]::Escape($Key))=" })
     $filtered += "$Key=`"$Value`""
-    Set-Content -Path $envPath -Value $filtered -Encoding utf8
+    # Write UTF-8 WITHOUT BOM so dotenv parses the first key (e.g. GEMINI_API_KEY) reliably on PowerShell 5.1
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($envPath, $filtered, $utf8NoBom)
     Write-Log -Level "OK" -Message "Menyimpan $Key=`"$Value`" ke $envPath"
 }
 
@@ -370,19 +373,19 @@ try {
 
     $kicadInfo = Find-KiCadCli
     if ($kicadInfo) {
-        if ($kicadInfo.Major -eq $TargetKiCadMajor) {
-            Write-Log -Level "OK" -Message "KiCad $TargetKiCadMajor terdeteksi: v$($kicadInfo.Version) ($($kicadInfo.Path))"
+        if ($kicadInfo.Major -ge $MinKiCadMajor) {
+            Write-Log -Level "OK" -Message "KiCad $($kicadInfo.Major) terdeteksi: v$($kicadInfo.Version) ($($kicadInfo.Path))"
         } else {
-            Write-Log -Level "WARN" -Message "Ditemukan KiCad v$($kicadInfo.Version) di $($kicadInfo.Path), bukan KiCad $TargetKiCadMajor."
+            Write-Log -Level "WARN" -Message "Ditemukan KiCad v$($kicadInfo.Version) di $($kicadInfo.Path) (disarankan KiCad >= $MinKiCadMajor)."
         }
     } else {
-        Write-Log -Level "WARN" -Message "kicad-cli.exe (KiCad $TargetKiCadMajor) tidak ditemukan di PATH maupun Program Files\KiCad."
+        Write-Log -Level "WARN" -Message "kicad-cli.exe (KiCad $MinKiCadMajor+) tidak ditemukan di PATH maupun Program Files\KiCad."
     }
 
     if ($SkipKiCad) {
-        Write-Log -Level "INFO" -Message "[-SkipKiCad] Melewati instalasi KiCad $TargetKiCadMajor."
-        $script:Skipped.Add("KiCad $TargetKiCadMajor (-SkipKiCad)") | Out-Null
-    } elseif ($null -eq $kicadInfo -or $kicadInfo.Major -ne $TargetKiCadMajor) {
+        Write-Log -Level "INFO" -Message "[-SkipKiCad] Melewati instalasi KiCad."
+        $script:Skipped.Add("KiCad (-SkipKiCad)") | Out-Null
+    } elseif ($null -eq $kicadInfo -or $kicadInfo.Major -lt $MinKiCadMajor) {
         if ($hasWinget) {
             $ok = Confirm-Install `
                 -Title "KiCad 10 (Lengkap + Library Resmi)" `
@@ -406,7 +409,7 @@ try {
     # Opsional: tawarkan menambahkan folder bin KiCad ke User PATH agar kicad-cli bisa dipanggil langsung
     if ($kicadInfo -and -not $CheckOnly) {
         $kicadBinDir = Split-Path -Parent $kicadInfo.Path
-        $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+        $userPath = [string][System.Environment]::GetEnvironmentVariable("Path", "User")
         if ($userPath -notlike "*$kicadBinDir*") {
             $addPathOk = Confirm-Install `
                 -Title "Tambahkan KiCad bin ke User PATH" `
@@ -442,12 +445,20 @@ try {
                         }
                     }
                 }
+                if ($pkgObj.devDependencies) {
+                    foreach ($prop in $pkgObj.devDependencies.PSObject.Properties) {
+                        $depPkg = Join-Path $nmPath (Join-Path $prop.Name "package.json")
+                        if (-not (Test-Path $depPkg)) {
+                            $missingDeps += $prop.Name
+                        }
+                    }
+                }
                 if ($missingDeps.Count -eq 0) { $nmOk = $true }
             } catch {
                 $missingDeps += "gagal membaca package.json ($($_.Exception.Message))"
             }
         } else {
-            foreach ($core in @("express","react","react-dom","vite","jszip","dotenv","lucide-react")) {
+            foreach ($core in @("express","react","react-dom","vite","jszip","dotenv","lucide-react","tsx","typescript")) {
                 if (-not (Test-Path (Join-Path $nmPath "$core\package.json"))) {
                     $missingDeps += $core
                 }
@@ -482,27 +493,84 @@ try {
     # ----------------------------- STEP 6: atopile (Opsional) -----------------
     Write-Step "Pengecekan CLI Opsional: atopile"
 
-    $atoCmd = Get-Command "atopile" -ErrorAction SilentlyContinue
-    if ($atoCmd) {
-        Write-Log -Level "OK" -Message "atopile terdeteksi ($($atoCmd.Source))."
+    $atopileBin = ""
+    $atoCandidates = New-Object System.Collections.Generic.List[string]
+    if ($env:ATO_CLI_PATH) { $atoCandidates.Add($env:ATO_CLI_PATH.Trim('"')) }
+    foreach ($name in @("ato.exe", "ato", "atopile.exe", "atopile")) {
+        $c = Get-Command $name -ErrorAction SilentlyContinue
+        if ($c) { $atoCandidates.Add($c.Source) }
+    }
+    $atoCandidates.Add((Join-Path $RepoRoot ".venv\Scripts\ato.exe"))
+    $atoCandidates.Add((Join-Path $RepoRoot ".venv\Scripts\atopile.exe"))
+    $atoCandidates.Add((Join-Path $env:USERPROFILE ".local\bin\ato.exe"))
+    $atoCandidates.Add((Join-Path $env:USERPROFILE ".local\bin\atopile.exe"))
+    foreach ($cand in $atoCandidates) {
+        if ($cand -and (Test-Path $cand)) {
+            $atopileBin = $cand
+            break
+        }
+    }
+
+    if ($atopileBin) {
+        $atoVer = (& $atopileBin --version 2>$null | Select-Object -First 1)
+        Write-Log -Level "OK" -Message "atopile terdeteksi: $atoVer ($atopileBin)"
     } elseif ($SkipAtopile) {
         Write-Log -Level "INFO" -Message "[-SkipAtopile] Melewati atopile opsional."
         $script:Skipped.Add("atopile (-SkipAtopile)") | Out-Null
-    } elseif ($pyCmd) {
-        Write-Log -Level "INFO" -Message "atopile belum terpasang (opsional — aplikasi tetap memakai built-in IR compiler tanpa atopile)."
+    } elseif ($null -ne (Get-Command "uv" -ErrorAction SilentlyContinue)) {
+        Write-Log -Level "INFO" -Message "atopile belum terpasang (opsional — file ato.yaml/main.ato/modules/*.ato tetap digenerate 1:1 tanpa ato CLI)."
         $ok = Confirm-Install `
-            -Title "atopile CLI (Opsional)" `
-            -Reason "Digunakan jika ingin menjalankan build_pipeline.py dengan compiler eksternal atopile." `
+            -Title "atopile CLI (via uv tool)" `
+            -Reason "Disarankan untuk menjalankan 'ato build' native (^0.16.0) di dalam folder proyek." `
+            -Packages "atopile (isolated tool oleh uv)" `
+            -EstimatedSize "~80 - 150 MB" `
+            -CommandPreview "uv tool install atopile"
+        if ($ok) {
+            $res = Invoke-TracedCommand -Description "Instal atopile (uv)" -FilePath "uv" -Arguments @("tool","install","atopile")
+            if ($res) {
+                Refresh-SessionPath
+                $found = Get-Command "ato.exe" -ErrorAction SilentlyContinue
+                if (-not $found) { $found = Get-Command "ato" -ErrorAction SilentlyContinue }
+                $atopileBin = if ($found) { $found.Source } else { Join-Path $env:USERPROFILE ".local\bin\ato.exe" }
+                $script:Installed.Add("atopile (uv)") | Out-Null
+            }
+        }
+    } elseif ($null -ne (Get-Command "pipx" -ErrorAction SilentlyContinue)) {
+        $ok = Confirm-Install `
+            -Title "atopile CLI (via pipx)" `
+            -Reason "Menjalankan 'ato build' native (^0.16.0) di environment terisolasi." `
+            -Packages "atopile (isolated venv oleh pipx)" `
+            -EstimatedSize "~80 - 150 MB" `
+            -CommandPreview "pipx install atopile"
+        if ($ok) {
+            $res = Invoke-TracedCommand -Description "Instal atopile (pipx)" -FilePath "pipx" -Arguments @("install","atopile")
+            if ($res) {
+                Refresh-SessionPath
+                $found = Get-Command "ato.exe" -ErrorAction SilentlyContinue
+                $atopileBin = if ($found) { $found.Source } else { Join-Path $env:USERPROFILE ".local\bin\ato.exe" }
+                $script:Installed.Add("atopile (pipx)") | Out-Null
+            }
+        }
+    } elseif ($pyCmd) {
+        Write-Log -Level "INFO" -Message "atopile belum terpasang (uv/pipx belum ada — fallback aman ke pip --user)."
+        $ok = Confirm-Install `
+            -Title "atopile CLI (Opsional via pip)" `
+            -Reason "Digunakan untuk menjalankan 'ato build' / 'ato add' secara lokal." `
             -Packages "atopile (Python package via pip)" `
             -EstimatedSize "~80 - 150 MB" `
             -CommandPreview "$($pyCmd.Source) -m pip install --user atopile"
         if ($ok) {
             $res = Invoke-TracedCommand -Description "Instal atopile via pip" -FilePath $pyCmd.Source -Arguments @("-m","pip","install","--user","atopile")
-            if ($res) { $script:Installed.Add("atopile (pip --user)") | Out-Null }
+            if ($res) {
+                $found = Get-Command "ato.exe" -ErrorAction SilentlyContinue
+                if (-not $found) { $found = Get-Command "atopile.exe" -ErrorAction SilentlyContinue }
+                if ($found) { $atopileBin = $found.Source }
+                $script:Installed.Add("atopile (pip --user)") | Out-Null
+            }
         }
     } else {
-        Write-Log -Level "INFO" -Message "Python tidak tersedia; atopile opsional dilewati."
-        $script:Skipped.Add("atopile (Python tidak tersedia)") | Out-Null
+        Write-Log -Level "INFO" -Message "uv/pipx/Python tidak tersedia; atopile opsional dilewati."
+        $script:Skipped.Add("atopile (uv/Python tidak tersedia)") | Out-Null
     }
 
     # ----------------------------- STEP 7: .env & Ringkasan -------------------
@@ -514,6 +582,42 @@ try {
         Write-Log -Level "INFO" -Message "[CheckOnly] Akan menulis KICAD_CLI_PATH=`"$($kicadInfo.Path)`" ke .env pada mode instalasi penuh."
     }
 
+    if ($atopileBin -and -not $CheckOnly) {
+        Set-DotEnvVar -Key "ATO_CLI_PATH" -Value $atopileBin
+    } elseif ($atopileBin -and $CheckOnly) {
+        Write-Log -Level "INFO" -Message "[CheckOnly] Akan menulis ATO_CLI_PATH=`"$atopileBin`" ke .env pada mode instalasi penuh."
+    }
+
+    # Verifikasi direktori library resmi KiCad (dibutuhkan untuk build ketat tanpa fallback palsu)
+    $symDir = ""
+    $fpDir  = ""
+    if ($kicadInfo) {
+        $kicadRoot = Split-Path -Parent (Split-Path -Parent $kicadInfo.Path)
+        $candSym = @( $env:KICAD_SYMBOL_DIR, (Join-Path $kicadRoot "share\kicad\symbols") )
+        $candFp  = @( $env:KICAD_FOOTPRINT_DIR, (Join-Path $kicadRoot "share\kicad\footprints") )
+        foreach ($d in $candSym) { if ($d -and (Test-Path $d)) { $symDir = $d; break } }
+        foreach ($d in $candFp)  { if ($d -and (Test-Path $d)) { $fpDir  = $d; break } }
+    }
+    if ($symDir -and $fpDir) {
+        Write-Log -Level "OK" -Message "Library KiCad lengkap: symbols=$symDir, footprints=$fpDir"
+    } else {
+        Write-Log -Level "WARN" -Message "Direktori library KiCad belum terdeteksi (symbols=$(if ($symDir) { $symDir } else { 'TIDAK ADA' }), footprints=$(if ($fpDir) { $fpDir } else { 'TIDAK ADA' }))."
+    }
+
+    # Cek keberadaan GEMINI_API_KEY tanpa pernah mencetak nilainya ke log
+    $envCheckPath = Join-Path $RepoRoot ".env"
+    if (Test-Path $envCheckPath) {
+        $gLine = Get-Content -Path $envCheckPath -ErrorAction SilentlyContinue | Where-Object { $_ -match "^GEMINI_API_KEY=" } | Select-Object -First 1
+        $gVal = if ($gLine) { ($gLine -replace "^GEMINI_API_KEY=", "").Trim('"', "'", ' ') } else { "" }
+        if ($gVal -and $gVal -ne "MY_GEMINI_API_KEY") {
+            Write-Log -Level "OK" -Message "GEMINI_API_KEY terkonfigurasi di .env (nilai disembunyikan)."
+        } else {
+            Write-Log -Level "WARN" -Message "GEMINI_API_KEY belum diisi di .env — fitur AI Agent & PDF Datasheet memerlukan key ini saat dijalankan lokal."
+        }
+    } else {
+        Write-Log -Level "WARN" -Message "File .env belum ada (salin .env.example ke .env lalu isi GEMINI_API_KEY untuk AI Agent)."
+    }
+
     Write-Host ""
     Write-Log -Level "INFO" -Message "================ RINGKASAN VERIFIKASI ================"
     $nFinal = Get-Command "node" -ErrorAction SilentlyContinue
@@ -522,7 +626,9 @@ try {
     Write-Log -Level "INFO" -Message "  node      : $(if ($nFinal) { (& $nFinal.Source -v).Trim() } else { 'TIDAK ADA' })"
     Write-Log -Level "INFO" -Message "  npm       : $(if ($mFinal) { (& $mFinal.Source -v).Trim() } else { 'TIDAK ADA' })"
     Write-Log -Level "INFO" -Message "  python    : $(if ($pFinal) { (& $pFinal.Source --version 2>&1 | Out-String).Trim() } else { 'TIDAK ADA' })"
-    Write-Log -Level "INFO" -Message "  kicad-cli : $(if ($kicadInfo) { "v$($kicadInfo.Version) ($($kicadInfo.Path))" } else { "TIDAK ADA (target: KiCad $TargetKiCadMajor)" })"
+    Write-Log -Level "INFO" -Message "  kicad-cli : $(if ($kicadInfo) { "v$($kicadInfo.Version) ($($kicadInfo.Path))" } else { "TIDAK ADA (target: KiCad $MinKiCadMajor+)" })"
+    Write-Log -Level "INFO" -Message "  libraries : sym=$(if ($symDir) { $symDir } else { 'TIDAK ADA' }) | fp=$(if ($fpDir) { $fpDir } else { 'TIDAK ADA' })"
+    Write-Log -Level "INFO" -Message "  atopile   : $(if ($atopileBin) { $atopileBin } else { 'tidak terpasang (opsional)' })"
     Write-Log -Level "INFO" -Message "  installed : $($script:Installed.Count) | skipped: $($script:Skipped.Count) | warnings: $($script:Warnings.Count) | errors: $($script:Errors.Count)"
     Write-Log -Level "INFO" -Message "  log file  : $LogFile"
     Write-Log -Level "INFO" -Message "======================================================"

@@ -2,10 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, Boxes, Code2, Cpu, LayoutGrid, Loader2, RefreshCw } from 'lucide-react';
 import { compileDslToIR, serializeIRToDsl } from '../shared/dslCompiler.ts';
 import { solvePcbFromIR } from '../shared/pcbSolver.ts';
+import { solveConstraintsFromIR } from '../shared/constraintSolver.ts';
+import { typeKeyToModuleFilename } from '../shared/atopileEmitter.ts';
 import type {
+  AgentActionInput,
+  AgentChatMessage,
+  AgentLoopStepResult,
   BackendCapabilities,
   BottomPanelTab,
   BusType,
+  CrossProbeSelection,
+  DatasheetExtractionResult,
   EdgePosition,
   LeftPaneTab,
   ModuleLibraryDef,
@@ -24,6 +31,7 @@ import { PinPlannerView } from './components/PinPlannerView.tsx';
 import { BottomConsole } from './components/BottomConsole.tsx';
 import { ExportModal } from './components/ExportModal.tsx';
 import { NewProjectModal } from './components/NewProjectModal.tsx';
+import { AtopileAgentPanel } from './components/AtopileAgentPanel.tsx';
 
 export default function App() {
   const [capabilities, setCapabilities] = useState<BackendCapabilities | null>(null);
@@ -35,12 +43,26 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [isBuilding, setIsBuilding] = useState(false);
+  const [isAtoBuilding, setIsAtoBuilding] = useState(false);
+  const [isLoopRunning, setIsLoopRunning] = useState(false);
+  const [isReadingPdf, setIsReadingPdf] = useState(false);
+  const [extractedDatasheet, setExtractedDatasheet] = useState<DatasheetExtractionResult | null>(null);
+  const [loopStepsByProject, setLoopStepsByProject] = useState<
+    Record<string, AgentLoopStepResult[]>
+  >({});
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [agentAutoApply, setAgentAutoApply] = useState(false);
+  const [agentSending, setAgentSending] = useState(false);
+  const [agentMessagesByProject, setAgentMessagesByProject] = useState<
+    Record<string, AgentChatMessage[]>
+  >({});
 
   const [viewMode, setViewMode] = useState<TopViewMode>('design');
   const [leftTab, setLeftTab] = useState<LeftPaneTab>('block');
   const [rightTab, setRightTab] = useState<RightPaneTab>('schematic');
   const [codeExpanded, setCodeExpanded] = useState(false);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [crossProbe, setCrossProbe] = useState<CrossProbeSelection | null>(null);
   const [highlightedBus, setHighlightedBus] = useState<BusType | null>(null);
   const [bottomTab, setBottomTab] = useState<BottomPanelTab>('terminal');
   const [bottomCollapsed, setBottomCollapsed] = useState(false);
@@ -110,6 +132,11 @@ export default function App() {
     return solvePcbFromIR(compiled);
   }, [compiled]);
 
+  const constraintReport = useMemo(() => {
+    if (!compiled) return null;
+    return solveConstraintsFromIR(compiled, pcbLayout);
+  }, [compiled, pcbLayout]);
+
   const persistDslImmediate = async (slug: string, code: string, note?: string, targetMcu?: string) => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -141,6 +168,8 @@ export default function App() {
   const handleSelectProject = async (slug: string) => {
     setApiBanner('');
     setSelectedBlockId(null);
+    setCrossProbe(null);
+    setExtractedDatasheet(null);
     setHighlightedBus(null);
     try {
       const fresh = await edaApi.getProject(slug);
@@ -162,6 +191,8 @@ export default function App() {
     setProjects(list.projects);
     applyLoadedState(created);
     setSelectedBlockId(null);
+    setCrossProbe(null);
+    setExtractedDatasheet(null);
     setHighlightedBus(null);
     setStatusLine(`Created folder projects/${created.project.slug}/`);
   };
@@ -291,6 +322,126 @@ export default function App() {
     );
   };
 
+  const handleQuickWireModule = (moduleId: string) => {
+    if (!activeState || !compiled) return;
+    const mod = compiled.modules.find((m) => m.id === moduleId);
+    const mcu = compiled.modules.find((m) => m.typeKey === 'stm32f103.BluePillCore');
+    if (!mod || !mcu) {
+      setStatusLine('Add an STM32F103 Blue Pill Core module first to auto-wire.');
+      return;
+    }
+    const aliasMap: Record<string, { alias: string; fromPort: string; toPort: string }> = {
+      'w5500.EthernetModule': { alias: 'spi_bus->spi1', fromPort: 'spi_bus', toPort: 'spi1' },
+      'max485.Transceiver': { alias: 'uart->usart2', fromPort: 'uart', toPort: 'usart2' },
+      'relay_4ch.QuadRelayModule': { alias: 'inputs->gpio_b[0..3]', fromPort: 'inputs', toPort: 'gpio_b[0..3]' },
+      'bme280.EnvSensor': { alias: 'i2c->i2c1', fromPort: 'i2c', toPort: 'i2c1' },
+      'tja1050.CanTransceiver': { alias: 'can_bus->can1', fromPort: 'can_bus', toPort: 'can1' },
+      'debug.SwdHeader': { alias: 'port->swd', fromPort: 'port', toPort: 'swd' },
+    };
+    const spec = aliasMap[mod.typeKey];
+    if (!spec) return;
+    const from = `${mod.dslName}.${spec.fromPort}`;
+    const to = `${mcu.dslName}.${spec.toPort}`;
+    if (compiled.busAliases.some((a) => a.from === from && a.to === to)) {
+      setStatusLine(`${mod.dslName} is already wired to ${mcu.dslName}.${spec.toPort}.`);
+      return;
+    }
+    const nextAliases = [...compiled.busAliases, { alias: spec.alias, from, to }];
+    const nextDsl = serializeIRToDsl({ ...compiled, busAliases: nextAliases });
+    setDraftDsl(nextDsl);
+    void persistDslImmediate(
+      activeState.project.slug,
+      nextDsl,
+      `Auto-wired ${from} -> ${to}`
+    );
+  };
+
+  const handleConnectPorts = (fromMod: string, fromPort: string, toMod: string, toPort: string) => {
+    if (!activeState || !compiled || fromMod === toMod) return;
+    const fm = compiled.modules.find((m) => m.id === fromMod);
+    const tm = compiled.modules.find((m) => m.id === toMod);
+    if (!fm || !tm) return;
+    const fp = fm.def.ports.find((p) => p.id === fromPort);
+    const tp = tm.def.ports.find((p) => p.id === toPort);
+    if (!fp || !tp) return;
+    if (fp.bus === 'power' || fp.bus === 'gnd' || tp.bus === 'power' || tp.bus === 'gnd') {
+      setStatusLine('Power and GND rails are wired automatically from PowerSupply_24V_3V3.');
+      return;
+    }
+    if (fp.bus !== tp.bus) {
+      setApiBanner(`Cannot connect incompatible buses: ${fp.label} (${fp.bus.toUpperCase()}) ↔ ${tp.label} (${tp.bus.toUpperCase()}).`);
+      return;
+    }
+
+    // If connecting peripheral ↔ MCU on a standard bus, upgrade to canonical full bus wiring cleanly
+    const mcuSide = fm.typeKey === 'stm32f103.BluePillCore' ? fm : tm.typeKey === 'stm32f103.BluePillCore' ? tm : null;
+    const periphSide = mcuSide?.id === fm.id ? tm : mcuSide?.id === tm.id ? fm : null;
+    if (mcuSide && periphSide) {
+      const busPair: Record<string, { alias: string; fromPort: string; toPort: string }> = {
+        spi: { alias: 'spi_bus->spi1', fromPort: 'spi_bus', toPort: 'spi1' },
+        uart: { alias: 'uart->usart2', fromPort: 'uart', toPort: 'usart2' },
+        relay: { alias: 'inputs->gpio_b[0..3]', fromPort: 'inputs', toPort: 'gpio_b[0..3]' },
+        i2c: { alias: 'i2c->i2c1', fromPort: 'i2c', toPort: 'i2c1' },
+        can: { alias: 'can_bus->can1', fromPort: 'can_bus', toPort: 'can1' },
+        swd: { alias: 'port->swd', fromPort: 'port', toPort: 'swd' },
+      };
+      const match = busPair[fp.bus];
+      if (match) {
+        const from = `${periphSide.dslName}.${match.fromPort}`;
+        const to = `${mcuSide.dslName}.${match.toPort}`;
+        if (!compiled.busAliases.some((a) => a.from === from && a.to === to)) {
+          const nextDsl = serializeIRToDsl({
+            ...compiled,
+            busAliases: [...compiled.busAliases, { alias: match.alias, from, to }],
+          });
+          setDraftDsl(nextDsl);
+          setApiBanner('');
+          void persistDslImmediate(
+            activeState.project.slug,
+            nextDsl,
+            `Connected ${fp.bus.toUpperCase()} bus: ${from} -> ${to}`
+          );
+          return;
+        }
+      }
+    }
+
+    // Fallback: direct port-to-port connection in DSL
+    const exists = compiled.connections.some(
+      (c) =>
+        (c.fromModule === fromMod && c.fromPort === fromPort && c.toModule === toMod && c.toPort === toPort) ||
+        (c.fromModule === toMod && c.fromPort === toPort && c.toModule === fromMod && c.toPort === fromPort)
+    );
+    if (exists) {
+      setStatusLine(`${fromMod}.${fromPort} is already connected to ${toMod}.${toPort}.`);
+      return;
+    }
+    const nextDsl = serializeIRToDsl({
+      ...compiled,
+      connections: [
+        ...compiled.connections,
+        {
+          id: `c_${fromMod}_${fromPort}_${toMod}_${toPort}`,
+          fromModule: fromMod,
+          fromPort,
+          toModule: toMod,
+          toPort,
+          netName: tp.netAlias || tp.id,
+          bus: fp.bus,
+          netclass: fp.bus.toUpperCase(),
+          widthMm: compiled.board.signalTrackMm,
+        },
+      ],
+    });
+    setDraftDsl(nextDsl);
+    setApiBanner('');
+    void persistDslImmediate(
+      activeState.project.slug,
+      nextDsl,
+      `Connected ${fromMod}.${fromPort} -> ${toMod}.${toPort}`
+    );
+  };
+
   const handleUpdateModuleConstraint = (
     moduleId: string,
     patch: { edgePosition?: EdgePosition; isolationGapMm?: number; hseMaxDistanceMm?: number }
@@ -395,6 +546,247 @@ export default function App() {
     }
   };
 
+  const handleSaveAtoFile = async (relPath: string, content: string) => {
+    if (!activeState) return;
+    const res = await edaApi.saveAtoFile(activeState.project.slug, relPath, content);
+    applyLoadedState(res.state);
+    setStatusLine(
+      `Saved projects/${activeState.project.slug}/${relPath}${
+        res.issues.length > 0 ? ` (${res.issues.length} syntax note(s))` : ''
+      }`
+    );
+  };
+
+  const flushDraftDslIfDirty = async () => {
+    if (!activeState) return;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (draftDsl !== activeState.dslCode) {
+      const saved = await edaApi.saveDsl(activeState.project.slug, draftDsl);
+      applyLoadedState(saved);
+    }
+  };
+
+  const handleRunAtoBuild = async () => {
+    if (!activeState || isAtoBuilding) return;
+    setIsAtoBuilding(true);
+    setApiBanner('');
+    setBottomCollapsed(false);
+    setBottomTab('terminal');
+    setStatusLine(`Running host \`ato build\` in projects/${activeState.project.slug}/…`);
+    try {
+      await flushDraftDslIfDirty();
+      const res = await edaApi.runAtoBuild(activeState.project.slug, 'default');
+      applyLoadedState(res.state);
+      if (res.atopileStatus.status === 'missing_cli') {
+        setStatusLine('Host `ato` CLI missing — ato.yaml/main.ato/modules/*.ato ready for local build');
+      } else if (res.atopileStatus.status === 'passed') {
+        setStatusLine(`ato build PASSED (${res.atopileStatus.durationMs}ms)`);
+      } else {
+        setStatusLine(`ato build FAILED (exit=${res.atopileStatus.exitCode})`);
+      }
+    } catch (err) {
+      setApiBanner(err instanceof Error ? err.message : 'Failed to run ato build.');
+      setStatusLine('ato build failed');
+    } finally {
+      setIsAtoBuilding(false);
+    }
+  };
+
+  const handleResyncAto = async () => {
+    if (!activeState) return;
+    setApiBanner('');
+    try {
+      await flushDraftDslIfDirty();
+      const fresh = await edaApi.resyncAto(activeState.project.slug);
+      applyLoadedState(fresh);
+      setStatusLine(`Re-synced .ato files from ${activeState.project.slug}.py (overrides cleared).`);
+    } catch (err) {
+      setApiBanner(err instanceof Error ? err.message : 'Failed to re-sync .ato files.');
+    }
+  };
+
+  const handleCrossProbe = (sel: CrossProbeSelection) => {
+    setCrossProbe(sel);
+    if (sel.moduleId) {
+      setSelectedBlockId(sel.moduleId);
+    }
+    if (sel.atoPath && sel.source !== 'canvas' && sel.source !== 'code') {
+      setViewMode('design');
+      setLeftTab('code');
+    }
+  };
+
+  const handleAddAtoPackage = async (packageSpec: string) => {
+    if (!activeState) return;
+    setApiBanner('');
+    setBottomCollapsed(false);
+    setBottomTab('terminal');
+    try {
+      const res = await edaApi.addAtoPackage(activeState.project.slug, packageSpec);
+      applyLoadedState(res.state);
+      setStatusLine(`[ato add] ${res.result.message}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to run ato add.';
+      setApiBanner(msg);
+      setStatusLine('ato add failed');
+    }
+  };
+
+  const handleUploadDatasheetPdf = (file: File) => {
+    if (!activeState || isReadingPdf) return;
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setApiBanner('Please upload a valid .pdf datasheet file.');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setApiBanner('PDF datasheet exceeds the 8 MB upload limit.');
+      return;
+    }
+    const slug = activeState.project.slug;
+    setIsReadingPdf(true);
+    setApiBanner('');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        const base64Pdf = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+        const extracted = await edaApi.extractDatasheet(slug, {
+          base64Pdf,
+          filename: file.name,
+        });
+        setExtractedDatasheet(extracted);
+        setStatusLine(`[Datasheet] Extracted ${extracted.partName} -> ${extracted.suggestedAtoPath}`);
+      } catch (err) {
+        setApiBanner(err instanceof Error ? err.message : 'Failed to read PDF datasheet.');
+        setStatusLine('Datasheet extraction failed');
+      } finally {
+        setIsReadingPdf(false);
+      }
+    };
+    reader.onerror = () => {
+      setApiBanner('Could not read the selected PDF file.');
+      setIsReadingPdf(false);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSaveDatasheetModule = async (path: string, code: string) => {
+    await handleSaveAtoFile(path, code);
+    setExtractedDatasheet(null);
+    setViewMode('design');
+    setLeftTab('code');
+    setCrossProbe({ atoPath: path, source: 'agent' });
+  };
+
+  const handleRunAutoFixLoop = async () => {
+    if (!activeState || isLoopRunning) return;
+    const slug = activeState.project.slug;
+    setIsLoopRunning(true);
+    setApiBanner('');
+    setBottomCollapsed(false);
+    setBottomTab('constraints');
+    setStatusLine(`[Auto-Fix Loop] Running bounded 3-step constraint audit on ${slug}…`);
+    try {
+      await flushDraftDslIfDirty();
+      const res = await edaApi.runAgentLoop(slug);
+      applyLoadedState(res.state);
+      setLoopStepsByProject((prev) => ({
+        ...prev,
+        [slug]: res.steps,
+      }));
+      setStatusLine(
+        `[Auto-Fix Loop] ${res.stoppedReason} (${res.steps.length} step): ${res.finalErrors} error(s), ${res.finalWarnings} warning(s)`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Auto-fix loop failed.';
+      setApiBanner(msg);
+      setStatusLine('Auto-fix loop failed');
+    } finally {
+      setIsLoopRunning(false);
+    }
+  };
+
+  const appendAgentMessage = (slug: string, msg: AgentChatMessage) => {
+    setAgentMessagesByProject((prev) => ({
+      ...prev,
+      [slug]: [...(prev[slug] ?? []), msg],
+    }));
+  };
+
+  const handleSendAgentMessage = async (text: string) => {
+    if (!activeState || agentSending) return;
+    const slug = activeState.project.slug;
+    const prevMsgs = agentMessagesByProject[slug] ?? [];
+    const userMsg: AgentChatMessage = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      text,
+      createdAt: new Date().toISOString(),
+    };
+    appendAgentMessage(slug, userMsg);
+    setAgentSending(true);
+    setApiBanner('');
+    try {
+      await flushDraftDslIfDirty();
+      const history = prevMsgs
+        .filter((m) => !m.error)
+        .slice(-10)
+        .map((m) => ({ role: m.role, text: m.text }));
+      const res = await edaApi.sendAgentMessage(slug, {
+        message: text,
+        history,
+        autoApply: agentAutoApply,
+      });
+      if (res.state) {
+        applyLoadedState(res.state);
+      }
+      appendAgentMessage(slug, {
+        id: `a_${Date.now()}`,
+        role: 'assistant',
+        text: res.reply,
+        summary: res.summary,
+        actions: res.appliedActions,
+        proposedActions: res.proposedActions,
+        createdAt: new Date().toISOString(),
+      });
+      setStatusLine(`[Agent] ${res.summary}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI Hardware Agent request failed.';
+      appendAgentMessage(slug, {
+        id: `e_${Date.now()}`,
+        role: 'assistant',
+        text: msg,
+        error: true,
+        createdAt: new Date().toISOString(),
+      });
+      setStatusLine('AI Agent error');
+    } finally {
+      setAgentSending(false);
+    }
+  };
+
+  const handleApplyProposedAction = async (action: AgentActionInput) => {
+    if (!activeState) return;
+    const slug = activeState.project.slug;
+    try {
+      if (action.type === 'update_ato_file' && action.path && action.content) {
+        await handleSaveAtoFile(action.path, action.content);
+        setLeftTab('code');
+      } else if (action.type === 'update_dsl' && action.content) {
+        await persistDslImmediate(slug, action.content, `[Agent] Updated ${slug}.py`);
+      } else if (action.type === 'run_ato_build') {
+        await handleRunAtoBuild();
+      } else if (action.type === 'run_build') {
+        await handleBuildPcb();
+      }
+    } catch (err) {
+      setApiBanner(err instanceof Error ? err.message : 'Failed to apply agent action.');
+    }
+  };
+
   const handleChangeViewMode = (mode: TopViewMode) => {
     setViewMode(mode);
     if (mode === 'code') {
@@ -432,7 +824,7 @@ export default function App() {
     );
   }
 
-  if (bootError || !activeState || !compiled || !pcbLayout) {
+  if (bootError || !activeState || !compiled || !pcbLayout || !constraintReport) {
     return (
       <div className="h-screen w-screen flex items-center justify-center bg-slate-50 p-6">
         <div className="max-w-md w-full bg-white border border-slate-300 p-6 space-y-3 shadow-sm">
@@ -477,6 +869,8 @@ export default function App() {
         onBuildPcb={() => void handleBuildPcb()}
         isBuilding={isBuilding}
         isSaving={isSaving}
+        agentOpen={agentOpen}
+        onToggleAgent={() => setAgentOpen((v) => !v)}
         onOpenExport={() => setExportOpen(true)}
       />
 
@@ -542,11 +936,25 @@ export default function App() {
                     compiled={compiled}
                     selectedBlockId={selectedBlockId}
                     highlightedBus={highlightedBus}
-                    onSelectBlock={setSelectedBlockId}
+                    onSelectBlock={(id) => {
+                      setSelectedBlockId(id);
+                      if (!id) {
+                        setCrossProbe(null);
+                        return;
+                      }
+                      const mod = compiled.modules.find((m) => m.id === id);
+                      setCrossProbe({
+                        moduleId: id,
+                        atoPath: mod ? typeKeyToModuleFilename(mod.typeKey) : undefined,
+                        source: 'canvas',
+                      });
+                    }}
                     onMoveBlockCommit={handleMoveBlockCommit}
                     onAddModule={handleAddModule}
                     onRemoveModule={handleRemoveModule}
                     onToggleConnectionBus={handleToggleConnectionBus}
+                    onConnectPorts={handleConnectPorts}
+                    onQuickWireModule={handleQuickWireModule}
                     onHighlightBus={setHighlightedBus}
                     onUpdateModuleConstraint={handleUpdateModuleConstraint}
                   />
@@ -554,7 +962,16 @@ export default function App() {
                   <DeclarativeCodeEditor
                     code={draftDsl}
                     filename={`${activeState.project.slug}.py`}
+                    atopileFiles={activeState.atopileFiles}
+                    atopileStatus={activeState.atopileStatus}
+                    crossProbe={crossProbe}
+                    onCrossProbe={handleCrossProbe}
                     onChangeCode={handleDslEdit}
+                    onSaveAtoFile={handleSaveAtoFile}
+                    onRunAtoBuild={() => void handleRunAtoBuild()}
+                    onResyncAto={() => void handleResyncAto()}
+                    onAddAtoPackage={handleAddAtoPackage}
+                    isAtoBuilding={isAtoBuilding}
                     onApplyOptimizer={handleApplyOptimizer}
                     onResetCode={handleGenerateCode}
                     expanded={codeExpanded}
@@ -630,6 +1047,36 @@ export default function App() {
             )}
           </div>
         )}
+
+        {agentOpen && (
+          <AtopileAgentPanel
+            projectSlug={activeState.project.slug}
+            atopileStatus={activeState.atopileStatus}
+            messages={agentMessagesByProject[activeState.project.slug] ?? []}
+            isSending={agentSending}
+            isAtoBuilding={isAtoBuilding}
+            isLoopRunning={isLoopRunning}
+            isReadingPdf={isReadingPdf}
+            autoApply={agentAutoApply}
+            extractedDatasheet={extractedDatasheet}
+            loopSteps={loopStepsByProject[activeState.project.slug] ?? []}
+            onToggleAutoApply={setAgentAutoApply}
+            onSendMessage={(txt) => void handleSendAgentMessage(txt)}
+            onApplyProposedAction={handleApplyProposedAction}
+            onRunAtoBuild={() => void handleRunAtoBuild()}
+            onRunAutoFixLoop={() => void handleRunAutoFixLoop()}
+            onUploadDatasheetPdf={handleUploadDatasheetPdf}
+            onSaveDatasheetModule={handleSaveDatasheetModule}
+            onDismissDatasheet={() => setExtractedDatasheet(null)}
+            onClearMessages={() =>
+              setAgentMessagesByProject((prev) => ({
+                ...prev,
+                [activeState.project.slug]: [],
+              }))
+            }
+            onClose={() => setAgentOpen(false)}
+          />
+        )}
       </main>
 
       <BottomConsole
@@ -640,6 +1087,9 @@ export default function App() {
         onToggleCollapse={() => setBottomCollapsed((v) => !v)}
         logs={activeState.logs}
         layout={pcbLayout}
+        constraintReport={constraintReport}
+        crossProbe={crossProbe}
+        onCrossProbe={handleCrossProbe}
         files={activeState.files}
         capabilities={capabilities}
         statusLine={statusLine}

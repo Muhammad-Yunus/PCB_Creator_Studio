@@ -299,12 +299,14 @@ export const MODULE_LIBRARY: Record<string, ModuleLibraryDef> = {
 };
 
 export const EXTRA_LIBRARY_ITEMS = [
+  MODULE_LIBRARY['stm32f103.BluePillCore'],
+  MODULE_LIBRARY['PowerSupply_24V_3V3'],
+  MODULE_LIBRARY['w5500.EthernetModule'],
+  MODULE_LIBRARY['max485.Transceiver'],
+  MODULE_LIBRARY['relay_4ch.QuadRelayModule'],
   MODULE_LIBRARY['tja1050.CanTransceiver'],
   MODULE_LIBRARY['bme280.EnvSensor'],
   MODULE_LIBRARY['debug.SwdHeader'],
-  MODULE_LIBRARY['relay_4ch.QuadRelayModule'],
-  MODULE_LIBRARY['w5500.EthernetModule'],
-  MODULE_LIBRARY['max485.Transceiver'],
 ];
 
 export const BUS_EXPANSIONS: Record<

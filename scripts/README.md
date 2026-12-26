@@ -1,4 +1,4 @@
-# Skrip Instalasi PCB Creator Studio (KiCad 10)
+# Skrip Instalasi PCB Creator Studio (KiCad 9/10 + atopile)
 
 Direktori ini berisi skrip pengecekan dependensi dan instalasi interaktif untuk **Windows** dan **Linux** dengan **logging step-by-step lengkap** di folder `logs/install_YYYYMMDD_HHMMSS.log`.
 
@@ -15,7 +15,7 @@ Direktori ini berisi skrip pengecekan dependensi dan instalasi interaktif untuk 
   ```
 - **Opsi tambahan:** `-SkipKiCad`, `-SkipAtopile`, `-Yes` (auto-konfirmasi), `-LogDir <path>`.
 
-Skrip otomatis mendeteksi instalasi **KiCad 10** di `C:\Program Files\KiCad\10.0\bin\kicad-cli.exe` (maupun `%LOCALAPPDATA%\Programs\KiCad` dan `PATH`), lalu menyimpan `KICAD_CLI_PATH` ke file `.env` tanpa menimpa variabel lain.
+Skrip otomatis mendeteksi **KiCad 9/10** di `C:\Program Files\KiCad\<versi>\bin\kicad-cli.exe` (maupun `%LOCALAPPDATA%\Programs\KiCad` dan `PATH`), **library resmi symbols/footprints**, **devDependencies npm** (`tsx`, `typescript`), serta **atopile (`ato`/`atopile`)** via `uv` / `pipx` / `pip`, lalu menulis `KICAD_CLI_PATH` dan `ATO_CLI_PATH` ke `.env` (UTF-8 tanpa BOM) tanpa menimpa variabel lain.
 
 ## Linux (Bash)
 
@@ -29,7 +29,7 @@ Skrip otomatis mendeteksi instalasi **KiCad 10** di `C:\Program Files\KiCad\10.0
   ```
 - **Opsi tambahan:** `--skip-kicad`, `--skip-atopile`, `--yes`, `--log-dir <path>`.
 
-Pada Ubuntu/Linux Mint, skrip menggunakan PPA resmi `ppa:kicad/kicad-10.0-releases` setelah mendapatkan persetujuan Anda.
+Pada Ubuntu/Linux Mint, skrip menawarkan PPA resmi `ppa:kicad/kicad-10.0-releases` bila KiCad belum terpasang; pada **Debian 13** (yang sudah menyediakan KiCad 9) skrip menerima KiCad >= 9 langsung tanpa peringatan palsu. Untuk **atopile (`^0.16.0`)**, skrip memprioritaskan `uv tool install atopile` lalu `pipx` atau `.venv`, dan memeriksa status `GEMINI_API_KEY` di `.env` tanpa mencetak nilainya ke log.
 
 ## Troubleshooting dari Log
 

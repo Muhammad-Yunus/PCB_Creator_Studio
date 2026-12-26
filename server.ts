@@ -5,10 +5,25 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { applyNaturalLanguageConstraintToDsl } from './shared/dslCompiler.ts';
-import type { BackendCapabilities } from './shared/types.ts';
+import { solveConstraintsFromIR } from './shared/constraintSolver.ts';
+import type {
+  AgentAppliedAction,
+  AgentLoopResponse,
+  AgentLoopStepResult,
+  AgentResponse,
+  BackendCapabilities,
+} from './shared/types.ts';
+import {
+  AiAgentError,
+  extractDatasheetToAtoModule,
+  isAiAgentConfigured,
+  runHardwareAgent,
+} from './server/aiAgent.ts';
+import { detectAtopileCli } from './server/atopileRunner.ts';
 import { dbGetProject, dbInsertLog, getDb } from './server/db.ts';
 import {
   PROJECTS_ROOT,
+  addAtopilePackage,
   createProject,
   createProjectZipBuffer,
   deleteProject,
@@ -17,8 +32,11 @@ import {
   listProjectFiles,
   listProjectsSummary,
   readProjectFile,
+  resyncAtopileFromCanvas,
   resolveProjectRenderSvg,
+  runProjectAtoBuild,
   runProjectBuild,
+  saveProjectAtoFile,
   saveProjectDsl,
   toggleProjectPinLock,
 } from './server/projectStore.ts';
@@ -34,34 +52,31 @@ function commandExists(cmd: string): boolean {
   }
 }
 
-function venvAtopileExists(): boolean {
-  const candidates = [
-    path.resolve('.venv', 'bin', 'atopile'),
-    path.resolve('.venv', 'Scripts', 'atopile.exe'),
-  ];
-  return candidates.some((p) => {
-    try {
-      return fs.existsSync(p);
-    } catch {
-      return false;
-    }
-  });
+const initialKicadStatus = detectKiCadCli();
+const initialKicadLibDirs = discoverKiCadLibraryDirs(initialKicadStatus.executable);
+const python3Available = commandExists('python3');
+
+function getCapabilities(): BackendCapabilities {
+  const ato = detectAtopileCli();
+  return {
+    sqlite: true,
+    python3: python3Available,
+    kicadCli: initialKicadStatus.available,
+    kicadVersion: initialKicadStatus.version,
+    kicadReason: initialKicadStatus.reason,
+    kicadSymbolDir: initialKicadLibDirs.symbolDir,
+    kicadFootprintDir: initialKicadLibDirs.footprintDir,
+    atopile: ato.available,
+    atopileVersion: ato.version,
+    atopileExecutable: ato.executable,
+    atopileReason: ato.reason,
+    aiAgentReady: isAiAgentConfigured(),
+    compiler: 'atopile-ir-v1',
+    projectsRoot: 'projects/',
+  };
 }
 
-const kicadStatus = detectKiCadCli();
-const kicadLibDirs = discoverKiCadLibraryDirs(kicadStatus.executable);
-const capabilities: BackendCapabilities = {
-  sqlite: true,
-  python3: commandExists('python3'),
-  kicadCli: kicadStatus.available,
-  kicadVersion: kicadStatus.version,
-  kicadReason: kicadStatus.reason,
-  kicadSymbolDir: kicadLibDirs.symbolDir,
-  kicadFootprintDir: kicadLibDirs.footprintDir,
-  atopile: commandExists('atopile') || venvAtopileExists(),
-  compiler: 'builtin-ir-v1',
-  projectsRoot: 'projects/',
-};
+const capabilities: BackendCapabilities = getCapabilities();
 
 function asyncRoute(handler: (req: Request, res: Response) => Promise<void> | void) {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -81,7 +96,7 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      capabilities,
+      capabilities: getCapabilities(),
       projectCount: listProjectsSummary().length,
       timestamp: new Date().toISOString(),
     });
@@ -169,6 +184,356 @@ async function startServer() {
     })
   );
 
+  // Save a single editable atopile file (ato.yaml, main.ato, or modules/<name>.ato)
+  app.put(
+    '/api/projects/:slug/ato-file',
+    asyncRoute((req, res) => {
+      const { path: relPath, content } = req.body ?? {};
+      if (typeof relPath !== 'string' || typeof content !== 'string') {
+        res.status(400).json({ error: 'Fields "path" and "content" must be strings.' });
+        return;
+      }
+      const result = saveProjectAtoFile(String(req.params.slug), relPath, content);
+      res.json(result);
+    })
+  );
+
+  // Run real host `ato build` inside projects/<slug>/ (honestly reports missing CLI)
+  app.post(
+    '/api/projects/:slug/ato-build',
+    asyncRoute((req, res) => {
+      const target = typeof req.body?.target === 'string' ? req.body.target : 'default';
+      const result = runProjectAtoBuild(String(req.params.slug), target);
+      res.json(result);
+    })
+  );
+
+  // Explicit force re-sync of ato.yaml/main.ato/modules/*.ato from <slug>.py canvas IR
+  app.post(
+    '/api/projects/:slug/ato-resync',
+    asyncRoute((req, res) => {
+      const state = resyncAtopileFromCanvas(String(req.params.slug));
+      res.json(state);
+    })
+  );
+
+  // Built-in Gemini AI Hardware Agent (server-side @google/genai Interactions API)
+  app.post(
+    '/api/projects/:slug/agent',
+    asyncRoute(async (req, res) => {
+      const slug = String(req.params.slug);
+      const { message, history, autoApply } = req.body ?? {};
+      if (typeof message !== 'string' || !message.trim()) {
+        res.status(400).json({ error: 'Field "message" is required.' });
+        return;
+      }
+
+      const current = getProjectFullState(slug);
+      const constraintReport = solveConstraintsFromIR(current.compiled, current.pcbLayout);
+      const agentOut = await runHardwareAgent({
+        slug,
+        message,
+        history: Array.isArray(history) ? history : [],
+        dslCode: current.dslCode,
+        compiled: current.compiled,
+        pcbLayout: current.pcbLayout,
+        atopileFiles: current.atopileFiles,
+        atopileStatus: current.atopileStatus,
+        kicadStatus: current.kicadStatus,
+        constraintReport,
+      });
+
+      const appliedActions: AgentAppliedAction[] = [];
+      let updatedState = current;
+      const shouldApply = Boolean(autoApply);
+
+      if (shouldApply && agentOut.actions.length > 0) {
+        for (const act of agentOut.actions) {
+          try {
+            if (act.type === 'update_ato_file' && act.path && act.content) {
+              const saved = saveProjectAtoFile(
+                slug,
+                act.path,
+                act.content,
+                `[AI Agent] Updated ${act.path}: ${act.reason}`
+              );
+              updatedState = saved.state;
+              appliedActions.push({
+                type: act.type,
+                path: act.path,
+                applied: true,
+                detail: `Saved ${act.path}${
+                  saved.issues.length > 0 ? ` (${saved.issues.length} syntax note(s))` : ''
+                }`,
+              });
+            } else if (act.type === 'update_dsl' && act.content) {
+              updatedState = saveProjectDsl(
+                slug,
+                act.content,
+                undefined,
+                `[AI Agent] Updated ${slug}.py: ${act.reason}`
+              );
+              appliedActions.push({
+                type: act.type,
+                path: `${slug}.py`,
+                applied: true,
+                detail: `Updated ${slug}.py and re-synced .ato project`,
+              });
+            } else if (act.type === 'run_ato_build') {
+              const resAto = runProjectAtoBuild(slug, 'default');
+              updatedState = resAto.state;
+              appliedActions.push({
+                type: act.type,
+                applied: resAto.atopileStatus.status !== 'missing_cli',
+                detail:
+                  resAto.atopileStatus.status === 'missing_cli'
+                    ? 'Host `ato` CLI not installed; skipped execution'
+                    : `ato build ${resAto.atopileStatus.status.toUpperCase()}`,
+              });
+            } else if (act.type === 'run_build') {
+              updatedState = runProjectBuild(slug);
+              appliedActions.push({
+                type: act.type,
+                applied: true,
+                detail:
+                  updatedState.kicadStatus.errors.length > 0
+                    ? `KiCad build blocked (${updatedState.kicadStatus.errors.length} error(s))`
+                    : 'KiCad build completed',
+              });
+            }
+          } catch (actErr) {
+            appliedActions.push({
+              type: act.type,
+              path: act.path,
+              applied: false,
+              detail: actErr instanceof Error ? actErr.message : 'Action failed',
+            });
+          }
+        }
+      }
+
+      dbInsertLog(
+        slug,
+        'terminal',
+        'info',
+        `[AI Agent] ${agentOut.summary}${
+          appliedActions.length > 0
+            ? ` (${appliedActions.filter((a) => a.applied).length}/${appliedActions.length} action(s) applied)`
+            : ''
+        }`
+      );
+
+      const response: AgentResponse = {
+        reply: agentOut.reply,
+        summary: agentOut.summary,
+        proposedActions: agentOut.actions,
+        appliedActions,
+        state: appliedActions.some((a) => a.applied) ? updatedState : undefined,
+        model: agentOut.model,
+      };
+      res.json(response);
+    })
+  );
+
+  // Host `ato add <package>` manager route (strict package allowlist, non-shell exec)
+  app.post(
+    '/api/projects/:slug/ato-add',
+    asyncRoute((req, res) => {
+      const packageSpec = String(req.body?.packageSpec || '').trim();
+      if (!packageSpec) {
+        res.status(400).json({ error: 'Field "packageSpec" is required.' });
+        return;
+      }
+      try {
+        const out = addAtopilePackage(String(req.params.slug), packageSpec);
+        res.json(out);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Invalid atopile package name.';
+        res.status(400).json({ error: msg });
+      }
+    })
+  );
+
+  // Multimodal PDF Datasheet Reader (scoped 15MB JSON limit ONLY for this route)
+  app.post(
+    '/api/projects/:slug/datasheet',
+    express.json({ limit: '15mb' }),
+    asyncRoute(async (req, res) => {
+      const slug = String(req.params.slug);
+      if (!dbGetProject(slug)) {
+        res.status(404).json({ error: `Project "${slug}" not found.` });
+        return;
+      }
+      const { base64Pdf, filename, note } = req.body ?? {};
+      if (typeof base64Pdf !== 'string' || !base64Pdf.trim()) {
+        res.status(400).json({ error: 'Field "base64Pdf" is required.' });
+        return;
+      }
+      const extracted = await extractDatasheetToAtoModule({
+        base64Pdf,
+        filename: typeof filename === 'string' ? filename : 'datasheet.pdf',
+        userNote: typeof note === 'string' ? note : undefined,
+      });
+      dbInsertLog(
+        slug,
+        'terminal',
+        'success',
+        `[Datasheet] Extracted ${extracted.partName} (${extracted.pins.length} pins, ${extracted.requiredParts.length} support parts) -> ${extracted.suggestedAtoPath}`
+      );
+      res.json(extracted);
+    })
+  );
+
+  // Multi-step Agentic DRC & Constraint Auto-Fix Loop (bounded max 3 steps)
+  app.post(
+    '/api/projects/:slug/agent-loop',
+    asyncRoute(async (req, res) => {
+      const slug = String(req.params.slug);
+      const goal =
+        typeof req.body?.goal === 'string' && req.body.goal.trim()
+          ? req.body.goal.trim().slice(0, 600)
+          : 'Diagnose and fix the highest-priority constraint, .ato syntax, voltage compatibility, or PCB layout issues.';
+      const MAX_STEPS = 3;
+      const steps: AgentLoopStepResult[] = [];
+      let stoppedReason: AgentLoopResponse['stoppedReason'] = 'max_steps';
+      let lastModel = 'gemini-helium';
+
+      const countIssues = (s: ReturnType<typeof getProjectFullState>) => {
+        const rep = solveConstraintsFromIR(s.compiled, s.pcbLayout);
+        const atoErrs = s.atopileStatus.issues.filter((i) => i.severity === 'error').length;
+        return {
+          rep,
+          errors: rep.failCount + s.kicadStatus.errors.length + atoErrs,
+          warnings: rep.warningCount,
+        };
+      };
+
+      let state = getProjectFullState(slug);
+
+      for (let step = 1; step <= MAX_STEPS; step++) {
+        const before = countIssues(state);
+        if (before.errors === 0 && step === 1 && before.warnings === 0) {
+          stoppedReason = 'clean';
+          break;
+        }
+
+        const out = await runHardwareAgent({
+          slug,
+          message: `[AUTO-FIX STEP ${step}/${MAX_STEPS}] Goal: ${goal}\nFocus on fixing the highest-priority remaining errors/warnings with minimal, valid edits. If no automatic edit can safely fix remaining items, return actions: [] and explain honestly.`,
+          history: steps.map((st) => ({
+            role: 'assistant' as const,
+            text: `Step ${st.step}: ${st.summary} (err ${st.errorsBefore}->${st.errorsAfter})`,
+          })),
+          dslCode: state.dslCode,
+          compiled: state.compiled,
+          pcbLayout: state.pcbLayout,
+          atopileFiles: state.atopileFiles,
+          atopileStatus: state.atopileStatus,
+          kicadStatus: state.kicadStatus,
+          constraintReport: before.rep,
+        });
+        lastModel = out.model;
+
+        const applied: AgentAppliedAction[] = [];
+        for (const act of out.actions) {
+          try {
+            if (act.type === 'update_ato_file' && act.path && act.content) {
+              const saved = saveProjectAtoFile(
+                slug,
+                act.path,
+                act.content,
+                `[Auto-Fix #${step}] Updated ${act.path}: ${act.reason}`
+              );
+              state = saved.state;
+              applied.push({
+                type: act.type,
+                path: act.path,
+                applied: true,
+                detail: `Saved ${act.path}`,
+              });
+            } else if (act.type === 'update_dsl' && act.content) {
+              state = saveProjectDsl(
+                slug,
+                act.content,
+                undefined,
+                `[Auto-Fix #${step}] Updated ${slug}.py: ${act.reason}`
+              );
+              applied.push({
+                type: act.type,
+                path: `${slug}.py`,
+                applied: true,
+                detail: `Updated ${slug}.py & re-synced .ato`,
+              });
+            } else if (act.type === 'run_ato_build') {
+              const r = runProjectAtoBuild(slug, 'default');
+              state = r.state;
+              applied.push({
+                type: act.type,
+                applied: r.atopileStatus.status !== 'missing_cli',
+                detail:
+                  r.atopileStatus.status === 'missing_cli'
+                    ? 'Host `ato` CLI missing; skipped'
+                    : `ato build ${r.atopileStatus.status.toUpperCase()}`,
+              });
+            } else if (act.type === 'run_build') {
+              state = runProjectBuild(slug);
+              applied.push({
+                type: act.type,
+                applied: true,
+                detail: 'KiCad build refreshed',
+              });
+            }
+          } catch (e) {
+            applied.push({
+              type: act.type,
+              path: act.path,
+              applied: false,
+              detail: e instanceof Error ? e.message : 'Action failed',
+            });
+          }
+        }
+
+        const after = countIssues(state);
+        steps.push({
+          step,
+          errorsBefore: before.errors,
+          warningsBefore: before.warnings,
+          errorsAfter: after.errors,
+          warningsAfter: after.warnings,
+          summary: out.summary,
+          actions: applied,
+        });
+
+        if (applied.filter((a) => a.applied).length === 0) {
+          stoppedReason = 'no_actions';
+          break;
+        }
+        if (after.errors === 0) {
+          stoppedReason = 'clean';
+          break;
+        }
+      }
+
+      const finalCount = countIssues(state);
+      dbInsertLog(
+        slug,
+        'terminal',
+        finalCount.errors === 0 ? 'success' : 'info',
+        `[Auto-Fix Loop] Finished (${stoppedReason}) after ${steps.length} step(s): ${finalCount.errors} error(s), ${finalCount.warnings} warning(s).`
+      );
+
+      const response: AgentLoopResponse = {
+        stoppedReason,
+        steps,
+        finalErrors: finalCount.errors,
+        finalWarnings: finalCount.warnings,
+        state,
+        model: lastModel,
+      };
+      res.json(response);
+    })
+  );
+
   // Toggle pin lock in SQLite
   app.put(
     '/api/projects/:slug/pins/:pin',
@@ -245,6 +610,10 @@ async function startServer() {
 
   // Structured API error handler
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AiAgentError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
     const msg = err instanceof Error ? err.message : 'Internal server error';
     const isClient =
       msg.includes('required') ||
@@ -279,7 +648,7 @@ async function startServer() {
   app.listen(port, '0.0.0.0', () => {
     console.log(`PCB Creator Studio backend running on http://0.0.0.0:${port}`);
     console.log(`SQLite DB: data/pcb_studio.db | Projects root: ${PROJECTS_ROOT}`);
-    console.log(`Host tools: python3=${capabilities.python3}, kicad-cli=${capabilities.kicadCli}${capabilities.kicadVersion ? ` (v${capabilities.kicadVersion})` : ''}, atopile=${capabilities.atopile}`);
+    console.log(`Host tools: python3=${capabilities.python3}, kicad-cli=${capabilities.kicadCli}${capabilities.kicadVersion ? ` (v${capabilities.kicadVersion})` : ''}, atopile=${capabilities.atopile}${capabilities.atopileVersion ? ` (v${capabilities.atopileVersion})` : ''}, aiAgent=${isAiAgentConfigured()}`);
   });
 }
 

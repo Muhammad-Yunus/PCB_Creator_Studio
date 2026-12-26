@@ -29,6 +29,7 @@ CHECK_ONLY=0
 AUTO_YES=0
 SKIP_KICAD=0
 SKIP_ATOPILE=0
+MIN_KICAD_MAJOR=9
 TARGET_KICAD_MAJOR=10
 MIN_NODE_MAJOR=22
 TOTAL_STEPS=7
@@ -414,19 +415,19 @@ KICAD_MAJOR=0
 if [[ -n "${KICAD_BIN}" ]]; then
   KICAD_VER="$("${KICAD_BIN}" --version 2>/dev/null | head -n1 | tr -d '\r' || true)"
   KICAD_MAJOR="$(printf '%s' "${KICAD_VER}" | sed -E 's/[^0-9]*([0-9]+).*/\1/' || echo 0)"
-  if [[ "${KICAD_MAJOR}" -eq "${TARGET_KICAD_MAJOR}" ]]; then
-    log_ok "KiCad ${TARGET_KICAD_MAJOR} terdeteksi: ${KICAD_VER} (${KICAD_BIN})"
+  if [[ "${KICAD_MAJOR}" -ge "${MIN_KICAD_MAJOR}" ]]; then
+    log_ok "KiCad ${KICAD_MAJOR} terdeteksi: ${KICAD_VER} (${KICAD_BIN})"
   else
-    log_warn "Ditemukan kicad-cli versi ${KICAD_VER:-unknown} di ${KICAD_BIN}, bukan KiCad ${TARGET_KICAD_MAJOR}."
+    log_warn "Ditemukan kicad-cli versi ${KICAD_VER:-unknown} di ${KICAD_BIN} (disarankan KiCad >= ${MIN_KICAD_MAJOR})."
   fi
 else
-  log_warn "kicad-cli (KiCad ${TARGET_KICAD_MAJOR}) tidak ditemukan."
+  log_warn "kicad-cli (KiCad ${MIN_KICAD_MAJOR}+) tidak ditemukan."
 fi
 
 if [[ ${SKIP_KICAD} -eq 1 ]]; then
-  log_info "[--skip-kicad] Melewati instalasi KiCad ${TARGET_KICAD_MAJOR}."
-  SKIPPED+=("KiCad ${TARGET_KICAD_MAJOR} (--skip-kicad)")
-elif [[ -z "${KICAD_BIN}" || "${KICAD_MAJOR}" -ne "${TARGET_KICAD_MAJOR}" ]]; then
+  log_info "[--skip-kicad] Melewati instalasi KiCad."
+  SKIPPED+=("KiCad (--skip-kicad)")
+elif [[ -z "${KICAD_BIN}" || "${KICAD_MAJOR}" -lt "${MIN_KICAD_MAJOR}" ]]; then
   if [[ "${PKG_MGR}" == "apt" && ${HAS_SUDO} -eq 1 ]]; then
     if [[ "${OS_ID}" == "ubuntu" || "${OS_ID}" == "linuxmint" || "${OS_ID}" == "pop" ]]; then
       if ask_confirm \
@@ -488,7 +489,7 @@ if [[ -d "${REPO_ROOT}/node_modules" ]]; then
       const fs = require('fs');
       const path = require('path');
       const pkg = JSON.parse(fs.readFileSync(path.join(process.argv[1], 'package.json'), 'utf8'));
-      const deps = Object.keys(pkg.dependencies || {});
+      const deps = [...Object.keys(pkg.dependencies || {}), ...Object.keys(pkg.devDependencies || {})];
       const missing = deps.filter((d) => !fs.existsSync(path.join(process.argv[1], 'node_modules', d, 'package.json')));
       process.stdout.write(missing.join(', '));
     " "${REPO_ROOT}" 2>/dev/null || echo "__CHECK_ERR__")"
@@ -497,7 +498,7 @@ if [[ -d "${REPO_ROOT}/node_modules" ]]; then
     fi
   else
     NM_MISSING_LIST=()
-    for core_pkg in express react react-dom vite jszip dotenv lucide-react; do
+    for core_pkg in express react react-dom vite jszip dotenv lucide-react tsx typescript; do
       [[ -f "${REPO_ROOT}/node_modules/${core_pkg}/package.json" ]] || NM_MISSING_LIST+=("${core_pkg}")
     done
     if [[ ${#NM_MISSING_LIST[@]} -eq 0 ]]; then
@@ -534,7 +535,7 @@ fi
 log_step "Pengecekan CLI Opsional: atopile"
 
 ATOPILE_BIN=""
-for cand in "$(command -v atopile 2>/dev/null || true)" "${REPO_ROOT}/.venv/bin/atopile" "${HOME}/.local/bin/atopile"; do
+for cand in "${ATO_CLI_PATH:-}" "$(command -v ato 2>/dev/null || true)" "$(command -v atopile 2>/dev/null || true)" "${REPO_ROOT}/.venv/bin/ato" "${REPO_ROOT}/.venv/bin/atopile" "${HOME}/.local/bin/ato" "${HOME}/.local/bin/atopile"; do
   if [[ -n "${cand}" && -x "${cand}" ]]; then
     ATOPILE_BIN="${cand}"
     break
@@ -547,16 +548,28 @@ elif [[ ${SKIP_ATOPILE} -eq 1 ]]; then
   log_info "[--skip-atopile] Melewati atopile opsional."
   SKIPPED+=("atopile (--skip-atopile)")
 else
-  log_info "atopile belum terpasang (opsional — aplikasi tetap memakai built-in IR compiler tanpa atopile)."
-  if command -v pipx >/dev/null 2>&1; then
+  log_info "atopile belum terpasang (opsional — file ato.yaml/main.ato/modules/*.ato tetap digenerate 1:1 tanpa ato CLI)."
+  if command -v uv >/dev/null 2>&1; then
+    if ask_confirm \
+      "atopile CLI (via uv tool)" \
+      "Disarankan untuk menjalankan \`ato build\` native (^0.16.0) di dalam folder proyek." \
+      "atopile (isolated tool oleh uv)" \
+      "~80 - 150 MB" \
+      "uv tool install atopile"; then
+      if run_traced "Instal atopile (uv)" uv tool install atopile; then
+        ATOPILE_BIN="$(command -v ato 2>/dev/null || command -v atopile 2>/dev/null || ([[ -x "${HOME}/.local/bin/ato" ]] && echo "${HOME}/.local/bin/ato") || echo "${HOME}/.local/bin/atopile")"
+        INSTALLED+=("atopile (uv)")
+      fi
+    fi
+  elif command -v pipx >/dev/null 2>&1; then
     if ask_confirm \
       "atopile CLI (Opsional via pipx)" \
-      "Digunakan jika ingin menjalankan build_pipeline.py dengan compiler eksternal atopile (aman untuk PEP 668 / Python 3.11+)." \
+      "Digunakan jika ingin menjalankan \`ato build\` native (^0.16.0) di dalam folder proyek (aman untuk PEP 668 / Python 3.11+)." \
       "atopile (isolated virtualenv oleh pipx)" \
       "~80 - 150 MB" \
       "pipx install atopile"; then
       if run_traced "Instal atopile (pipx)" pipx install atopile; then
-        ATOPILE_BIN="$(command -v atopile 2>/dev/null || echo "${HOME}/.local/bin/atopile")"
+        ATOPILE_BIN="$(command -v ato 2>/dev/null || command -v atopile 2>/dev/null || ([[ -x "${HOME}/.local/bin/ato" ]] && echo "${HOME}/.local/bin/ato") || echo "${HOME}/.local/bin/atopile")"
         INSTALLED+=("atopile (pipx)")
       fi
     fi
@@ -573,7 +586,11 @@ else
       fi
       if [[ -x "${VENV_DIR}/bin/pip" ]]; then
         if run_traced "Instal atopile di .venv" "${VENV_DIR}/bin/pip" install atopile; then
-          ATOPILE_BIN="${VENV_DIR}/bin/atopile"
+          if [[ -x "${VENV_DIR}/bin/ato" ]]; then
+            ATOPILE_BIN="${VENV_DIR}/bin/ato"
+          else
+            ATOPILE_BIN="${VENV_DIR}/bin/atopile"
+          fi
           INSTALLED+=("atopile (.venv)")
         fi
       else
@@ -581,8 +598,8 @@ else
       fi
     fi
   else
-    log_info "pipx maupun python3-venv belum tersedia; atopile opsional dilewati. (Jika ingin memasang nanti: sudo apt install pipx && pipx install atopile)"
-    SKIPPED+=("atopile (pipx/python3-venv tidak tersedia)")
+    log_info "uv, pipx, maupun python3-venv belum tersedia; atopile opsional dilewati. (Pasang nanti: curl -LsSf https://astral.sh/uv/install.sh | sh && uv tool install atopile)"
+    SKIPPED+=("atopile (uv/pipx/python3-venv tidak tersedia)")
   fi
 fi
 
@@ -595,6 +612,40 @@ elif [[ -n "${KICAD_BIN}" && ${CHECK_ONLY} -eq 1 ]]; then
   log_info "[check-only] Akan menulis KICAD_CLI_PATH=\"${KICAD_BIN}\" ke .env pada mode instalasi penuh."
 fi
 
+if [[ -n "${ATOPILE_BIN}" && ${CHECK_ONLY} -eq 0 ]]; then
+  update_env_var "ATO_CLI_PATH" "${ATOPILE_BIN}"
+elif [[ -n "${ATOPILE_BIN}" && ${CHECK_ONLY} -eq 1 ]]; then
+  log_info "[check-only] Akan menulis ATO_CLI_PATH=\"${ATOPILE_BIN}\" ke .env pada mode instalasi penuh."
+fi
+
+# Verifikasi direktori library resmi KiCad (dibutuhkan untuk build ketat tanpa fallback palsu)
+SYM_DIR=""
+FP_DIR=""
+for d in "${KICAD_SYMBOL_DIR:-}" /usr/share/kicad/symbols /usr/local/share/kicad/symbols; do
+  if [[ -n "${d}" && -d "${d}" ]]; then SYM_DIR="${d}"; break; fi
+done
+for d in "${KICAD_FOOTPRINT_DIR:-}" /usr/share/kicad/footprints /usr/local/share/kicad/footprints; do
+  if [[ -n "${d}" && -d "${d}" ]]; then FP_DIR="${d}"; break; fi
+done
+if [[ -n "${SYM_DIR}" && -n "${FP_DIR}" ]]; then
+  log_ok "Library KiCad lengkap: symbols=${SYM_DIR}, footprints=${FP_DIR}"
+else
+  log_warn "Direktori library KiCad belum lengkap (symbols=${SYM_DIR:-TIDAK ADA}, footprints=${FP_DIR:-TIDAK ADA}). Pasang kicad-symbols & kicad-footprints untuk build ketat."
+fi
+
+# Cek status GEMINI_API_KEY tanpa pernah mencetak nilainya ke log
+ENV_FILE_CHECK="${REPO_ROOT}/.env"
+if [[ -f "${ENV_FILE_CHECK}" ]]; then
+  GKEY_VAL="$(grep -E '^GEMINI_API_KEY=' "${ENV_FILE_CHECK}" | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | tr -d ' \r' || true)"
+  if [[ -n "${GKEY_VAL}" && "${GKEY_VAL}" != "MY_GEMINI_API_KEY" ]]; then
+    log_ok "GEMINI_API_KEY terkonfigurasi di .env (nilai disembunyikan)."
+  else
+    log_warn "GEMINI_API_KEY belum diisi di .env — fitur AI Agent & PDF Datasheet memerlukan key ini saat dijalankan lokal."
+  fi
+else
+  log_warn "File .env belum ada (salin .env.example ke .env lalu isi GEMINI_API_KEY untuk AI Agent)."
+fi
+
 # Verifikasi akhir cepat
 echo ""
 log_info "================ RINGKASAN VERIFIKASI ================"
@@ -604,8 +655,9 @@ command -v python3 >/dev/null 2>&1 && log_info "  python3   : $(python3 --versio
 if [[ -n "${KICAD_BIN}" ]]; then
   log_info "  kicad-cli : $("${KICAD_BIN}" --version 2>/dev/null | head -n1) (${KICAD_BIN})"
 else
-  log_info "  kicad-cli : TIDAK ADA (target: KiCad ${TARGET_KICAD_MAJOR})"
+  log_info "  kicad-cli : TIDAK ADA (target: KiCad ${MIN_KICAD_MAJOR}+)"
 fi
+log_info "  libraries : sym=${SYM_DIR:-TIDAK ADA} | fp=${FP_DIR:-TIDAK ADA}"
 if [[ -n "${ATOPILE_BIN}" ]]; then
   log_info "  atopile   : ${ATOPILE_BIN}"
 else

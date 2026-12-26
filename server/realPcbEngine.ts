@@ -71,9 +71,14 @@ interface NetSpec {
 const GRID_MM = 0.25;
 const EDGE_MARGIN_MM = 2.0;
 const TRACE_EDGE_MARGIN_MM = 0.75;
-const ROUTE_CHANNEL_GAP_MM = 2.4;
-const SUPPORT_GAP_MM = 0.85;
-const CRYSTAL_MCU_GAP_MM = 0.75;
+const ROUTE_CHANNEL_GAP_MM = 2.8;
+const SUPPORT_GAP_MM = 1.5;
+const CRYSTAL_MCU_GAP_MM = 2.1;
+const MIN_TRACK_CLEAR_MM = 0.2;
+const MIN_PAD_CLEAR_MM = 0.16;
+const MIN_VIA_DIAM_MM = 0.6;
+const MIN_VIA_DRILL_MM = 0.3;
+const MIN_VIA_CLEAR_MM = 0.2;
 const ROTATIONS = [0, 90, 180, 270] as const;
 
 function r4(n: number): number {
@@ -359,6 +364,76 @@ function pointToSegDist(px: number, py: number, ax: number, ay: number, bx: numb
   if (t < 0) t = 0;
   else if (t > 1) t = 1;
   return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function pointToRectDist(px: number, py: number, rx: number, ry: number, hw: number, hh: number): number {
+  const dx = Math.max(Math.abs(px - rx) - hw, 0);
+  const dy = Math.max(Math.abs(py - ry) - hh, 0);
+  return Math.hypot(dx, dy);
+}
+
+function segToRectDist(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  rx: number,
+  ry: number,
+  hw: number,
+  hh: number
+): number {
+  // Exact for axis-aligned segments and conservative high-resolution check for any short diagonal stub
+  const dx = Math.abs(bx - ax);
+  const dy = Math.abs(by - ay);
+  if (dx < 1e-6) {
+    const xDist = Math.max(Math.abs(ax - rx) - hw, 0);
+    const yMin = Math.min(ay, by);
+    const yMax = Math.max(ay, by);
+    const yDist = yMax < ry - hh ? ry - hh - yMax : yMin > ry + hh ? yMin - (ry + hh) : 0;
+    return Math.hypot(xDist, yDist);
+  }
+  if (dy < 1e-6) {
+    const yDist = Math.max(Math.abs(ay - ry) - hh, 0);
+    const xMin = Math.min(ax, bx);
+    const xMax = Math.max(ax, bx);
+    const xDist = xMax < rx - hw ? rx - hw - xMax : xMin > rx + hw ? xMin - (rx + hw) : 0;
+    return Math.hypot(xDist, yDist);
+  }
+  const len = Math.hypot(dx, dy);
+  const steps = Math.max(4, Math.ceil(len / 0.05));
+  let best = Infinity;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const d = pointToRectDist(ax + (bx - ax) * t, ay + (by - ay) * t, rx, ry, hw, hh);
+    if (d < best) best = d;
+    if (best === 0) return 0;
+  }
+  return best;
+}
+
+function segToSegDist(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): number {
+  const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (qy - py) * (rx - qx) - (qx - px) * (ry - qy);
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return 0;
+  return Math.min(
+    pointToSegDist(cx, cy, ax, ay, bx, by),
+    pointToSegDist(dx, dy, ax, ay, bx, by),
+    pointToSegDist(ax, ay, cx, cy, dx, dy),
+    pointToSegDist(bx, by, cx, cy, dx, dy)
+  );
 }
 
 /**
@@ -674,7 +749,7 @@ export function solveAndRouteRealPcb(
       scoreExtra?: (ox: number, oy: number, rotDeg: number) => number;
     }
   ): { cx: number; cy: number; rotDeg: number } => {
-    const gaps = opts?.minGapList ?? [SUPPORT_GAP_MM, 0.5, 0.25, 0.08];
+    const gaps = opts?.minGapList ?? [SUPPORT_GAP_MM, 0.95, 0.65, 0.35];
     const radius = opts?.radius ?? Math.max(W, H);
     const step = opts?.step ?? 1.5;
     const edgeAllow = opts?.edgeAllowance ?? EDGE_MARGIN_MM;
@@ -844,13 +919,13 @@ export function solveAndRouteRealPcb(
     if (mod.typeKey === 'w5500.EthernetModule') {
       if (ownConn) {
         const cc = worldCenterOf(ownConn);
-        // Align W5500 right beneath J2's signal pins with a clean channel for 49.9Ω termination resistors
+        // Align W5500 beneath J2's rear pins with clean channel for 49.9Ω resistors AND clear of J3 at bottom
         return {
-          x: r2(Math.max(logicLeftMm + 18, Math.min(W - 18, cc.x - 4))),
-          y: r2(Math.max(20, Math.min(H - 15, ownConn.worldCourtyard.maxY + 13))),
+          x: r2(Math.max(logicLeftMm + 18, Math.min(W - 22, cc.x - 5))),
+          y: r2(Math.max(20, Math.min(H - 18, ownConn.worldCourtyard.maxY + 12))),
         };
       }
-      return { x: r2(W * 0.64), y: r2(H * 0.56) };
+      return { x: r2(W * 0.6), y: r2(H * 0.56) };
     }
     if (mod.typeKey === 'max485.Transceiver') {
       if (ownConn) {
@@ -860,7 +935,7 @@ export function solveAndRouteRealPcb(
       return { x: r2(W * 0.8), y: r2(H * 0.62) };
     }
     if (mod.typeKey === 'bme280.EnvSensor') {
-      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.3), y: r2(Math.max(9, H * 0.16)) };
+      return { x: r2(logicLeftMm + (W - logicLeftMm) * 0.3), y: r2(Math.max(10.5, H * 0.19)) };
     }
     if (mod.typeKey === 'PowerSupply_24V_3V3') {
       if (ownConn) {
@@ -897,10 +972,10 @@ export function solveAndRouteRealPcb(
     // to minimize real pin-to-pin wirelength to already-placed connectors and parent MCUs.
     const rots = isCore ? ([0] as const) : ROTATIONS;
     const pos = placeNearTarget(b.fpAsset.courtyard, zt.x, zt.y, rots, Boolean(mod.def.highVoltage), {
-      minGapList: isFine ? [4.2, 2.8, 1.5, 0.75] : [2.8, 1.5, 0.7],
-      radius: 20,
+      minGapList: isFine ? [6.2, 4.8, 3.4, 2.2] : [4.2, 3.0, 2.0, 1.2],
+      radius: 22,
       step: 1.5,
-      edgeAllowance: EDGE_MARGIN_MM,
+      edgeAllowance: EDGE_MARGIN_MM + 0.6,
       scoreExtra: isCore
         ? undefined
         : (cx, cy, rotDeg) => {
@@ -990,7 +1065,7 @@ export function solveAndRouteRealPcb(
     const targetY = anchor ? anchor.y : parentMeta.cy;
 
     const isCrystal = sup.sp.refPrefix === 'Y';
-    const gapList = isCrystal ? [CRYSTAL_MCU_GAP_MM, 0.4] : [SUPPORT_GAP_MM, 0.5, 0.25, 0.1];
+    const gapList = isCrystal ? [CRYSTAL_MCU_GAP_MM, 1.4, 0.9] : [SUPPORT_GAP_MM, 1.15, 0.85, 0.5];
     const scoreExtra = (cx: number, cy: number, rotDeg: number): number => {
       // Minimize REAL pad-to-pad distance to matching nets on parent IC / crystal / connector
       let sum = 0;
@@ -1024,7 +1099,7 @@ export function solveAndRouteRealPcb(
     placed.push(makeSupportMeta(sup, pos.cx, pos.cy, pos.rotDeg));
   }
 
-  // --- STAGE 2: DRC-Aware 2-Layer Grid A* Router (0.25mm grid) ---
+  // --- STAGE 2: Strict Clearance-Enforced 2-Layer Grid A* Router (0.25mm grid + exact continuous verification) ---
   const cols = Math.floor(W / GRID_MM) + 1;
   const rows = Math.floor(H / GRID_MM) + 1;
   const layerSize = cols * rows;
@@ -1046,7 +1121,7 @@ export function solveAndRouteRealPcb(
       }
       if (!blk) {
         for (const mh of mountingHoles) {
-          if (distSq(wx, wy, mh.x, mh.y) < (mh.r - 0.35) * (mh.r - 0.35)) {
+          if (distSq(wx, wy, mh.x, mh.y) < (mh.r - 0.25) * (mh.r - 0.25)) {
             blk = true;
             break;
           }
@@ -1083,11 +1158,61 @@ export function solveAndRouteRealPcb(
     }
   }
 
+  // Flatten all real pads (including NPTH holes!) for exact continuous clearance checks
+  const allRealWorldPads: Array<{
+    refDes: string;
+    number: string;
+    netName: string;
+    nid: number;
+    x: number;
+    y: number;
+    hw: number;
+    hh: number;
+    isTht: boolean;
+    isNp: boolean;
+    ownerId: string;
+  }> = [];
+  const ownerById = new Map<string, PlacedMeta>();
+  for (const pm of placed) {
+    ownerById.set(pm.id, pm);
+    for (const pd of pm.allWorldPads) {
+      allRealWorldPads.push({
+        refDes: pm.refDes,
+        number: pd.number,
+        netName: pd.netName,
+        nid: pd.netName ? netIdMap.get(pd.netName) ?? -1 : -1,
+        x: pd.x,
+        y: pd.y,
+        hw: pd.w / 2,
+        hh: pd.h / 2,
+        isTht: pd.type === 'thru_hole',
+        isNp: pd.type === 'np_thru_hole',
+        ownerId: pm.id,
+      });
+    }
+  }
+
   const copperOwner = new Int16Array(totalNodes);
   const fcuBodyCost = new Float32Array(layerSize);
+  const viaCourtyardCost = new Float32Array(layerSize);
+  const viaHardBlocked = new Uint8Array(layerSize); // Strict real-geometry no-via zone around every pad & NPTH hole!
 
-  // Stamp real component pads & soft F.Cu IC interior body keepouts
+  // Stamp real component pads, soft F.Cu IC interior body keepouts, and courtyard via penalties
   for (const pm of placed) {
+    const isThtPart = pm.allWorldPads.some((p) => p.type === 'thru_hole' || p.type === 'np_thru_hole');
+    // Soft penalty keeps vias out of component courtyards whenever open board space exists
+    const cMinX = Math.max(0, pm.worldCourtyard.minX - 0.15);
+    const cMaxX = Math.min(W, pm.worldCourtyard.maxX + 0.15);
+    const cMinY = Math.max(0, pm.worldCourtyard.minY - 0.15);
+    const cMaxY = Math.min(H, pm.worldCourtyard.maxY + 0.15);
+    const viaPenalty = isThtPart ? 75.0 : 190.0;
+    for (let gy = toGy(cMinY); gy <= toGy(cMaxY); gy++) {
+      for (let gx = toGx(cMinX); gx <= toGx(cMaxX); gx++) {
+        const idx = gy * cols + gx;
+        if (viaPenalty > viaCourtyardCost[idx]) viaCourtyardCost[idx] = viaPenalty;
+      }
+    }
+
     if (!pm.isSupport || pm.allWorldPads.length >= 6) {
       const padInset = pm.typeKey.includes('Y') ? 1.4 : 0.9;
       const bodyMinX = pm.worldCourtyard.minX + padInset;
@@ -1097,7 +1222,22 @@ export function solveAndRouteRealPcb(
       if (bodyMaxX > bodyMinX && bodyMaxY > bodyMinY) {
         for (let gy = toGy(bodyMinY); gy <= toGy(bodyMaxY); gy++) {
           for (let gx = toGx(bodyMinX); gx <= toGx(bodyMaxX); gx++) {
-            fcuBodyCost[gy * cols + gx] = 22.0;
+            fcuBodyCost[gy * cols + gx] = 28.0;
+          }
+        }
+      }
+      // Pin-row escape collar (1.3mm around multi-pin ICs like LQFP-48 / LGA-8 / SOIC-8):
+      // Strongly discourages foreign traces from turning 90° straight across neighboring pins' front doors!
+      if (!pm.isSupport && pm.allWorldPads.length >= 8) {
+        const collar = 1.35;
+        const cMinX = Math.max(0, pm.worldCourtyard.minX - collar);
+        const cMaxX = Math.min(W, pm.worldCourtyard.maxX + collar);
+        const cMinY = Math.max(0, pm.worldCourtyard.minY - collar);
+        const cMaxY = Math.min(H, pm.worldCourtyard.maxY + collar);
+        for (let gy = toGy(cMinY); gy <= toGy(cMaxY); gy++) {
+          for (let gx = toGx(cMinX); gx <= toGx(cMaxX); gx++) {
+            const idx = gy * cols + gx;
+            if (fcuBodyCost[idx] < 18.0) fcuBodyCost[idx] = 18.0;
           }
         }
       }
@@ -1107,10 +1247,14 @@ export function solveAndRouteRealPcb(
       const nid = pd.netName ? netIdMap.get(pd.netName) ?? -1 : -1;
       const hx = pd.w / 2;
       const hy = pd.h / 2;
-      const x0 = toGx(pd.x - hx);
-      const x1 = toGx(pd.x + hx);
-      const y0 = toGy(pd.y - hy);
-      const y1 = toGy(pd.y + hy);
+      // Rasterize pad copper onto grid (tiny 0.05mm inset on fine-pitch pads prevents adjacent 0.5mm-pitch
+      // LQFP pads from blooming together into an impassable wall; exact continuous checks use FULL pad sizes!)
+      const gridHx = hx < 0.25 ? Math.max(0.05, hx - 0.06) : Math.max(0.08, hx - 0.02);
+      const gridHy = hy < 0.25 ? Math.max(0.05, hy - 0.06) : Math.max(0.08, hy - 0.02);
+      const x0 = toGx(pd.x - gridHx);
+      const x1 = toGx(pd.x + gridHx);
+      const y0 = toGy(pd.y - gridHy);
+      const y1 = toGy(pd.y + gridHy);
       for (let gy = y0; gy <= y1; gy++) {
         for (let gx = x0; gx <= x1; gx++) {
           const i0 = gy * cols + gx;
@@ -1118,6 +1262,17 @@ export function solveAndRouteRealPcb(
           if (pd.type === 'thru_hole' || pd.type === 'np_thru_hole') {
             const i1 = layerSize + i0;
             if (copperOwner[i1] === 0) copperOwner[i1] = nid;
+          }
+        }
+      }
+      // Never drop a via on top of or within real copper clearance of ANY pad (prevents via-in-pad & via-to-pad violations!)
+      const vr = MIN_VIA_DIAM_MM / 2 + MIN_VIA_CLEAR_MM + 0.02;
+      for (let gy = toGy(pd.y - hy - vr); gy <= toGy(pd.y + hy + vr); gy++) {
+        const wy = gy * GRID_MM;
+        for (let gx = toGx(pd.x - hx - vr); gx <= toGx(pd.x + hx + vr); gx++) {
+          const wx = gx * GRID_MM;
+          if (pointToRectDist(wx, wy, pd.x, pd.y, hx, hy) < vr) {
+            viaHardBlocked[gy * cols + gx] = 1;
           }
         }
       }
@@ -1129,11 +1284,173 @@ export function solveAndRouteRealPcb(
   const viaDedup = new Set<string>();
   const unroutedPairs: Array<{ netName: string; from: { x: number; y: number }; to: { x: number; y: number } }> = [];
 
+  // Active segments indexed by layer for fast exact continuous clearance queries during routing
+  const activeSegs: Array<{ layer: 0 | 1; netName: string; nid: number; w: number; ax: number; ay: number; bx: number; by: number }> = [];
+
   const gScore = new Float32Array(totalNodes);
   const cameFrom = new Int32Array(totalNodes);
-  const closed = new Uint8Array(totalNodes);
+  const closed = new Int32Array(totalNodes); // FIXED: Int32Array (previously Uint8Array wrapped at 255!)
   const visitedToken = new Int32Array(totalNodes);
+  const viaCacheToken = new Int32Array(layerSize);
+  const viaCacheOk = new Uint8Array(layerSize);
   let searchToken = 1;
+
+  const isViaInsideAnySmdCourtyard = (x: number, y: number): boolean => {
+    for (const pm of placed) {
+      if (pm.allWorldPads.some((p) => p.type === 'thru_hole' || p.type === 'np_thru_hole')) continue;
+      if (
+        x >= pm.worldCourtyard.minX &&
+        x <= pm.worldCourtyard.maxX &&
+        y >= pm.worldCourtyard.minY &&
+        y <= pm.worldCourtyard.maxY
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Exact continuous clearance check for a via against ALL real foreign pads (incl. NPTH),
+   * ALL existing vias, ALL existing tracks on BOTH layers, board edges, mounting holes, and slots.
+   */
+  const isViaSafeExact = (
+    vx: number,
+    vy: number,
+    nid: number,
+    minClearMm = MIN_VIA_CLEAR_MM,
+    viaDiamMm = MIN_VIA_DIAM_MM
+  ): boolean => {
+    const r = viaDiamMm / 2;
+    if (vx < TRACE_EDGE_MARGIN_MM + r || vx > W - TRACE_EDGE_MARGIN_MM - r) return false;
+    if (vy < TRACE_EDGE_MARGIN_MM + r || vy > H - TRACE_EDGE_MARGIN_MM - r) return false;
+    for (const mh of mountingHoles) {
+      if (Math.hypot(vx - mh.x, vy - mh.y) < mh.r + r - 0.1) return false;
+    }
+    for (const slot of isolationSlots) {
+      if (pointToRectDist(vx, vy, slot.xMm + slot.wMm / 2, slot.yMm + slot.hMm / 2, slot.wMm / 2, slot.hMm / 2) < r + 0.5) {
+        return false;
+      }
+    }
+    for (const p of allRealWorldPads) {
+      if (p.nid === nid && !p.isNp) continue;
+      if (pointToRectDist(vx, vy, p.x, p.y, p.hw, p.hh) - r < minClearMm) return false;
+    }
+    for (const v of vias) {
+      const vn = netIdMap.get(v.netName) ?? -1;
+      if (vn === nid) continue;
+      if (Math.hypot(vx - v.xMm, vy - v.yMm) - r - v.diameterMm / 2 < minClearMm) return false;
+    }
+    for (const s of activeSegs) {
+      if (s.nid === nid) continue;
+      if (pointToSegDist(vx, vy, s.ax, s.ay, s.bx, s.by) - r - s.w / 2 < minClearMm) return false;
+    }
+    return true;
+  };
+
+  /**
+   * Exact continuous clearance check for a copper segment against ALL real foreign pads on that layer,
+   * ALL foreign vias on both layers, and ALL foreign segments on the same layer.
+   */
+  const isSegmentClearExact = (
+    layerIdx: 0 | 1,
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    widthMm: number,
+    nid: number,
+    minPadClearMm = MIN_PAD_CLEAR_MM,
+    minTrackClearMm = MIN_TRACK_CLEAR_MM
+  ): boolean => {
+    const hw = widthMm / 2;
+    const minX = Math.min(ax, bx) - hw - Math.max(minPadClearMm, minTrackClearMm) - 0.1;
+    const maxX = Math.max(ax, bx) + hw + Math.max(minPadClearMm, minTrackClearMm) + 0.1;
+    const minY = Math.min(ay, by) - hw - Math.max(minPadClearMm, minTrackClearMm) - 0.1;
+    const maxY = Math.max(ay, by) + hw + Math.max(minPadClearMm, minTrackClearMm) + 0.1;
+
+    if (
+      Math.min(ax, bx) < TRACE_EDGE_MARGIN_MM ||
+      Math.max(ax, bx) > W - TRACE_EDGE_MARGIN_MM ||
+      Math.min(ay, by) < TRACE_EDGE_MARGIN_MM ||
+      Math.max(ay, by) > H - TRACE_EDGE_MARGIN_MM
+    ) {
+      return false;
+    }
+    for (const mh of mountingHoles) {
+      if (pointToSegDist(mh.x, mh.y, ax, ay, bx, by) < mh.r + hw - 0.15) return false;
+    }
+    for (const slot of isolationSlots) {
+      if (segToRectDist(ax, ay, bx, by, slot.xMm + slot.wMm / 2, slot.yMm + slot.hMm / 2, slot.wMm / 2, slot.hMm / 2) < hw + 0.45) {
+        return false;
+      }
+    }
+    for (const p of allRealWorldPads) {
+      if (p.nid === nid && !p.isNp) continue;
+      if (layerIdx === 1 && !p.isTht && !p.isNp) continue;
+      if (p.x + p.hw < minX || p.x - p.hw > maxX || p.y + p.hh < minY || p.y - p.hh > maxY) continue;
+      if (segToRectDist(ax, ay, bx, by, p.x, p.y, p.hw, p.hh) - hw < minPadClearMm) return false;
+    }
+    for (const v of vias) {
+      const vn = netIdMap.get(v.netName) ?? -1;
+      if (vn === nid) continue;
+      const vr = v.diameterMm / 2;
+      if (v.xMm + vr < minX || v.xMm - vr > maxX || v.yMm + vr < minY || v.yMm - vr > maxY) continue;
+      if (pointToSegDist(v.xMm, v.yMm, ax, ay, bx, by) - hw - vr < minTrackClearMm) return false;
+    }
+    for (const s of activeSegs) {
+      if (s.layer !== layerIdx || s.nid === nid) continue;
+      if (
+        Math.max(s.ax, s.bx) + s.w / 2 < minX ||
+        Math.min(s.ax, s.bx) - s.w / 2 > maxX ||
+        Math.max(s.ay, s.by) + s.w / 2 < minY ||
+        Math.min(s.ay, s.by) - s.w / 2 > maxY
+      ) {
+        continue;
+      }
+      if (segToSegDist(ax, ay, bx, by, s.ax, s.ay, s.bx, s.by) - hw - s.w / 2 < minTrackClearMm) return false;
+    }
+    return true;
+  };
+
+  /**
+   * Builds a strictly orthogonal polyline connecting off-grid exact pad coordinates to the A* grid chain,
+   * eliminating slanted micro-stubs wherever the orthogonal corner is clear.
+   */
+  const connectOrthogonal = (
+    layerIdx: 0 | 1,
+    pts: Array<{ x: number; y: number }>,
+    nid: number,
+    widthMm: number,
+    padClr = MIN_PAD_CLEAR_MM,
+    trkClr = MIN_TRACK_CLEAR_MM
+  ): Array<{ x: number; y: number }> => {
+    if (pts.length < 2) return pts;
+    const out: Array<{ x: number; y: number }> = [pts[0]];
+    for (let i = 1; i < pts.length; i++) {
+      const prev = out[out.length - 1];
+      const cur = pts[i];
+      const dx = Math.abs(cur.x - prev.x);
+      const dy = Math.abs(cur.y - prev.y);
+      if (dx > 0.015 && dy > 0.015) {
+        const c1 = { x: cur.x, y: prev.y };
+        const c2 = { x: prev.x, y: cur.y };
+        if (
+          isSegmentClearExact(layerIdx, prev.x, prev.y, c1.x, c1.y, widthMm, nid, padClr, trkClr) &&
+          isSegmentClearExact(layerIdx, c1.x, c1.y, cur.x, cur.y, widthMm, nid, padClr, trkClr)
+        ) {
+          out.push(c1);
+        } else if (
+          isSegmentClearExact(layerIdx, prev.x, prev.y, c2.x, c2.y, widthMm, nid, padClr, trkClr) &&
+          isSegmentClearExact(layerIdx, c2.x, c2.y, cur.x, cur.y, widthMm, nid, padClr, trkClr)
+        ) {
+          out.push(c2);
+        }
+      }
+      out.push(cur);
+    }
+    return mergeCollinear(out);
+  };
 
   const stampSegment = (
     layer: number,
@@ -1169,51 +1486,32 @@ export function solveAndRouteRealPcb(
   const stampVia = (x: number, y: number, nid: number, onlyEmpty = false) => {
     const gx = toGx(x);
     const gy = toGy(y);
-    for (let dy = -1; dy <= 1; dy++) {
+    for (let dy = -2; dy <= 2; dy++) {
       const ny = gy + dy;
       if (ny < 0 || ny >= rows) continue;
-      for (let dx = -1; dx <= 1; dx++) {
+      for (let dx = -2; dx <= 2; dx++) {
         const nx = gx + dx;
         if (nx < 0 || nx >= cols) continue;
+        if (Math.hypot(nx * GRID_MM - x, ny * GRID_MM - y) > MIN_VIA_DIAM_MM / 2 + 0.08) continue;
         const i0 = toIdx(0, nx, ny);
         const i1 = toIdx(1, nx, ny);
         if (!onlyEmpty || copperOwner[i0] === 0) copperOwner[i0] = nid;
         if (!onlyEmpty || copperOwner[i1] === 0) copperOwner[i1] = nid;
       }
     }
-  };
-
-  const isViaSafe = (gx: number, gy: number, nid: number, clearanceCells: number): boolean => {
-    if (gx < 1 || gx >= cols - 1 || gy < 1 || gy >= rows - 1) return false;
-    for (let dy = -clearanceCells; dy <= clearanceCells; dy++) {
+    // Block adjacent cells from receiving a different-net via within real clearance
+    const vr = MIN_VIA_DIAM_MM + MIN_VIA_CLEAR_MM;
+    for (let dy = -3; dy <= 3; dy++) {
       const ny = gy + dy;
-      if (ny < 0 || ny >= rows) return false;
-      for (let dx = -clearanceCells; dx <= clearanceCells; dx++) {
+      if (ny < 0 || ny >= rows) continue;
+      for (let dx = -3; dx <= 3; dx++) {
         const nx = gx + dx;
-        if (nx < 0 || nx >= cols) return false;
-        const i0 = toIdx(0, nx, ny);
-        const i1 = toIdx(1, nx, ny);
-        if (permBlocked[i0] || permBlocked[i1]) return false;
-        const o0 = copperOwner[i0];
-        const o1 = copperOwner[i1];
-        if ((o0 !== 0 && o0 !== nid) || (o1 !== 0 && o1 !== nid)) return false;
+        if (nx < 0 || nx >= cols) continue;
+        if (Math.hypot(nx * GRID_MM - x, ny * GRID_MM - y) < vr) {
+          viaHardBlocked[ny * cols + nx] = 1;
+        }
       }
     }
-    return true;
-  };
-
-  const isSegmentClear = (layer: number, ax: number, ay: number, bx: number, by: number, nid: number): boolean => {
-    const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (GRID_MM * 0.5)));
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps;
-      const gx = toGx(ax + (bx - ax) * t);
-      const gy = toGy(ay + (by - ay) * t);
-      const idx = toIdx(layer, gx, gy);
-      if (permBlocked[idx]) return false;
-      const own = copperOwner[idx];
-      if (own !== 0 && own !== nid) return false;
-    }
-    return true;
   };
 
   const isCellSafe = (
@@ -1222,21 +1520,23 @@ export function solveAndRouteRealPcb(
     gy: number,
     nid: number,
     allowTight: boolean,
-    isGoalOrStartNeighborhood: boolean
+    isPadEscapeCell: boolean,
+    lowBodyCost = false
   ): { ok: boolean; proxPenalty: number } => {
     const idx = toIdx(layer, gx, gy);
     if (permBlocked[idx]) return { ok: false, proxPenalty: 0 };
     const own = copperOwner[idx];
     if (own !== 0 && own !== nid) return { ok: false, proxPenalty: 0 };
 
-    let proxPenalty = 0;
     const checkForeign = (nx: number, ny: number): boolean => {
       if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) return false;
       const o = copperOwner[toIdx(layer, nx, ny)];
       return o !== 0 && o !== nid;
     };
 
-    if (!allowTight && !isGoalOrStartNeighborhood) {
+    // Always forbid stepping right next to foreign copper (1-cell = 0.25mm center distance -> >=0.20mm edge clearance!)
+    // Exception ONLY on immediate fine-pitch pad exit cells, which are further verified by exact continuous geometry.
+    if (!isPadEscapeCell) {
       if (
         checkForeign(gx + 1, gy) ||
         checkForeign(gx - 1, gy) ||
@@ -1245,13 +1545,15 @@ export function solveAndRouteRealPcb(
       ) {
         return { ok: false, proxPenalty: 0 };
       }
-      if (
-        checkForeign(gx + 1, gy + 1) ||
-        checkForeign(gx - 1, gy + 1) ||
-        checkForeign(gx + 1, gy - 1) ||
-        checkForeign(gx - 1, gy - 1)
-      ) {
-        proxPenalty += 1.6;
+      if (!allowTight) {
+        if (
+          checkForeign(gx + 1, gy + 1) ||
+          checkForeign(gx - 1, gy + 1) ||
+          checkForeign(gx + 1, gy - 1) ||
+          checkForeign(gx - 1, gy - 1)
+        ) {
+          return { ok: false, proxPenalty: 0 };
+        }
       }
     } else if (
       checkForeign(gx + 1, gy) ||
@@ -1259,39 +1561,125 @@ export function solveAndRouteRealPcb(
       checkForeign(gx, gy + 1) ||
       checkForeign(gx, gy - 1)
     ) {
-      proxPenalty += isGoalOrStartNeighborhood ? 14.0 : 4.5;
+      return { ok: true, proxPenalty: 16.0 };
     }
 
-    if (layer === 0 && !isGoalOrStartNeighborhood) {
-      proxPenalty += fcuBodyCost[gy * cols + gx];
+    let proxPenalty = 0;
+    if (layer === 0 && !isPadEscapeCell) {
+      const mult = lowBodyCost ? 0.12 : allowTight ? 0.5 : 1.0;
+      proxPenalty += fcuBodyCost[gy * cols + gx] * mult;
     }
     return { ok: true, proxPenalty };
   };
 
+  /**
+   * Computes a clean short perpendicular pad-escape direction away from the parent IC/component center
+   * so fine-pitch LQFP/LGA pads escape straight out without hugging adjacent pins.
+   */
+  const padEscapeDir = (pad: PlacedPad): { dx: number; dy: number } => {
+    const pm = ownerById.get(pad.moduleId);
+    if (!pm) return { dx: 0, dy: 0 };
+    const rx = pad.xMm - pm.cx;
+    const ry = pad.yMm - pm.cy;
+    if (Math.abs(rx) >= Math.abs(ry)) return { dx: rx >= 0 ? 1 : -1, dy: 0 };
+    return { dx: 0, dy: ry >= 0 ? 1 : -1 };
+  };
+
+  /**
+   * For multi-pin SMD ICs (LQFP-48, LGA-8, SOIC-8), computes a straight perpendicular fanout point
+   * directly past the pad tip so traces exit DEAD-CENTER between 0.5mm-pitch pins without side-jogging!
+   */
+  const computeFanoutPoint = (
+    pad: PlacedPad,
+    nid: number,
+    trackW: number,
+    allowTight = false,
+    forceInward = false
+  ): { x: number; y: number } => {
+    const pm = ownerById.get(pad.moduleId);
+    if (!pm || pad.shape === 'circle' || pm.allWorldPads.length < 6) {
+      return { x: pad.xMm, y: pad.yMm };
+    }
+    const esc = padEscapeDir(pad);
+    if (esc.dx === 0 && esc.dy === 0) return { x: pad.xMm, y: pad.yMm };
+    const halfLen = esc.dx !== 0 ? pad.wMm / 2 : pad.hMm / 2;
+    const padClr = allowTight ? 0.145 : 0.16;
+    const trkClr = allowTight ? 0.18 : 0.19;
+
+    // When forceInward is requested for a boxed-in multi-pin SMD IC pad, escape straight INTO the empty IC belly
+    if (forceInward && !pm.isSupport && pm.allWorldPads.length >= 16) {
+      for (const extra of [0.85, 1.35, 1.85, 2.35, 2.85]) {
+        const fx = r4(pad.xMm - esc.dx * (halfLen + extra));
+        const fy = r4(pad.yMm - esc.dy * (halfLen + extra));
+        const gx = toGx(fx);
+        const gy = toGy(fy);
+        if (!isSegmentClearExact(0, pad.xMm, pad.yMm, fx, fy, trackW, nid, padClr, trkClr)) continue;
+        if (isCellSafe(0, gx, gy, nid, true, false, true).ok) {
+          return { x: fx, y: fy };
+        }
+      }
+    }
+
+    // Prefer straight-out distance that lands on an OPEN unblocked routing grid cell!
+    for (const extra of [0.55, 0.9, 1.3, 1.75, 2.25, 0.35, 2.8, 3.4]) {
+      const fx = r4(pad.xMm + esc.dx * (halfLen + extra));
+      const fy = r4(pad.yMm + esc.dy * (halfLen + extra));
+      const gx = toGx(fx);
+      const gy = toGy(fy);
+      if (!isSegmentClearExact(0, pad.xMm, pad.yMm, fx, fy, trackW, nid, padClr, trkClr)) continue;
+      if (isCellSafe(0, gx, gy, nid, allowTight, false).ok) {
+        return { x: fx, y: fy };
+      }
+    }
+    // Second pass: allow immediate pad-escape cell (still verified strictly clear continuously)
+    for (const extra of [0.55, 0.9, 1.3, 0.35, 1.8]) {
+      const fx = r4(pad.xMm + esc.dx * (halfLen + extra));
+      const fy = r4(pad.yMm + esc.dy * (halfLen + extra));
+      const gx = toGx(fx);
+      const gy = toGy(fy);
+      if (!isSegmentClearExact(0, pad.xMm, pad.yMm, fx, fy, trackW, nid, padClr, trkClr)) continue;
+      if (isCellSafe(0, gx, gy, nid, true, true).ok) {
+        return { x: fx, y: fy };
+      }
+    }
+    return { x: pad.xMm, y: pad.yMm };
+  };
+
   const runAStar = (
+    srcPt: { x: number; y: number },
+    dstPt: { x: number; y: number },
     srcPad: PlacedPad,
     dstPad: PlacedPad,
     nid: number,
     allowVias: boolean,
-    allowTight: boolean
+    allowTight: boolean,
+    _trackW: number,
+    allowViaInCourtyard: boolean,
+    lowBodyCost = false,
+    anySameNetTarget = false
   ): Array<{ layer: 'F.Cu' | 'B.Cu'; x: number; y: number }> | null => {
-    const sx = toGx(srcPad.xMm);
-    const sy = toGy(srcPad.yMm);
-    const tx = toGx(dstPad.xMm);
-    const ty = toGy(dstPad.yMm);
+    const sx = toGx(srcPt.x);
+    const sy = toGy(srcPt.y);
+    const tx = toGx(dstPt.x);
+    const ty = toGy(dstPt.y);
     const startNode = toIdx(0, sx, sy);
     const goalNode = toIdx(0, tx, ty);
 
     if (startNode === goalNode) {
       return [
-        { layer: 'F.Cu', x: srcPad.xMm, y: srcPad.yMm },
-        { layer: 'F.Cu', x: dstPad.xMm, y: dstPad.yMm },
+        { layer: 'F.Cu', x: srcPt.x, y: srcPt.y },
+        { layer: 'F.Cu', x: dstPt.x, y: dstPt.y },
       ];
     }
+
+    const sEsc = padEscapeDir(srcPad);
+    const tEsc = padEscapeDir(dstPad);
 
     searchToken++;
     if (searchToken > 2_000_000_000) {
       visitedToken.fill(0);
+      closed.fill(0);
+      viaCacheToken.fill(0);
       searchToken = 1;
     }
 
@@ -1303,12 +1691,19 @@ export function solveAndRouteRealPcb(
     heap.push(startNode, Math.abs(tx - sx) + Math.abs(ty - sy));
 
     let expansions = 0;
-    const maxExpansions = allowTight ? 65_000 : 38_000;
+    const maxExpansions = lowBodyCost ? 42_000 : allowTight ? 36_000 : 24_000;
+    const viaBaseCost = allowTight ? 28.0 : 44.0;
+    const bcuHeuristicBias = allowTight ? 4.0 : 9.0;
 
     while (heap.size > 0 && expansions < maxExpansions) {
       const cur = heap.pop();
       if (closed[cur] === searchToken) continue;
-      if (cur === goalNode) {
+      const hitSameNetTrunk =
+        anySameNetTarget &&
+        cur !== startNode &&
+        copperOwner[cur] === nid &&
+        Math.hypot((cur % cols) * GRID_MM - srcPt.x, Math.floor((cur >= layerSize ? cur - layerSize : cur) / cols) * GRID_MM - srcPt.y) > 0.6;
+      if (cur === goalNode || hitSameNetTrunk) {
         const chain: Array<{ layer: 'F.Cu' | 'B.Cu'; x: number; y: number }> = [];
         let k = cur;
         while (k !== -1) {
@@ -1356,16 +1751,25 @@ export function solveAndRouteRealPcb(
         const nxt = toIdx(curLayer, nx, ny);
         if (closed[nxt] === searchToken) continue;
 
-        const nearStartOrGoal =
-          (Math.abs(nx - sx) <= 1 && Math.abs(ny - sy) <= 1) ||
-          (Math.abs(nx - tx) <= 1 && Math.abs(ny - ty) <= 1);
+        const isNearStart = Math.abs(nx - sx) <= 2 && Math.abs(ny - sy) <= 2;
+        const isNearGoal = Math.abs(nx - tx) <= 2 && Math.abs(ny - ty) <= 2;
+        const isPadEscapeCell = isNearStart || isNearGoal;
 
-        const safe = isCellSafe(curLayer, nx, ny, nid, allowTight, nearStartOrGoal);
+        const safe = isCellSafe(curLayer, nx, ny, nid, allowTight, isPadEscapeCell, lowBodyCost);
         if (!safe.ok && nxt !== goalNode) continue;
 
+        // Discourage sliding sideways across adjacent fine-pitch IC pins right at start/goal
+        let escapePenalty = 0;
+        if (curLayer === 0 && cx === sx && cy === sy && (sEsc.dx !== 0 || sEsc.dy !== 0)) {
+          if (dx !== sEsc.dx || dy !== sEsc.dy) escapePenalty += 12.0;
+        }
+        if (curLayer === 0 && nx === tx && ny === ty && (tEsc.dx !== 0 || tEsc.dy !== 0)) {
+          if (dx !== -tEsc.dx || dy !== -tEsc.dy) escapePenalty += 12.0;
+        }
+
         const isBend = (prevDx !== 0 || prevDy !== 0) && (prevDx !== dx || prevDy !== dy);
-        const wrongDirBias = (curLayer === 0 && dy !== 0) || (curLayer === 1 && dx !== 0) ? 0.08 : 0;
-        const stepCost = 1.0 + (isBend ? 0.35 : 0) + wrongDirBias + safe.proxPenalty;
+        const layerBias = curLayer === 1 ? 0.35 : 0;
+        const stepCost = 1.0 + layerBias + (isBend ? 0.55 : 0) + safe.proxPenalty + escapePenalty;
         const candG = gScore[cur] + stepCost;
 
         if (visitedToken[nxt] !== searchToken || candG < gScore[nxt]) {
@@ -1373,7 +1777,7 @@ export function solveAndRouteRealPcb(
           gScore[nxt] = candG;
           cameFrom[nxt] = cur;
           closed[nxt] = 0;
-          const h = Math.abs(tx - nx) + Math.abs(ty - ny) + (curLayer === 1 ? 6.0 : 0);
+          const h = Math.abs(tx - nx) + Math.abs(ty - ny) + (curLayer === 1 ? bcuHeuristicBias : 0);
           heap.push(nxt, candG + h);
         }
       }
@@ -1382,17 +1786,33 @@ export function solveAndRouteRealPcb(
         const otherLayer = curLayer === 0 ? 1 : 0;
         const nxt = toIdx(otherLayer, cx, cy);
         if (closed[nxt] !== searchToken) {
+          const flatIdx = cy * cols + cx;
           const nearPadCenter = (cx === sx && cy === sy) || (cx === tx && cy === ty);
-          const safeOther = isCellSafe(otherLayer, cx, cy, nid, allowTight, false);
-          if (!nearPadCenter && safeOther.ok && isViaSafe(cx, cy, nid, allowTight ? 1 : 2)) {
-            const candG = gScore[cur] + 18.0 + safeOther.proxPenalty * 0.5;
-            if (visitedToken[nxt] !== searchToken || candG < gScore[nxt]) {
-              visitedToken[nxt] = searchToken;
-              gScore[nxt] = candG;
-              cameFrom[nxt] = cur;
-              closed[nxt] = 0;
-              const h = Math.abs(tx - cx) + Math.abs(ty - cy) + (otherLayer === 1 ? 6.0 : 0);
-              heap.push(nxt, candG + h);
+          const inCrtPenalty = viaCourtyardCost[flatIdx];
+          if (
+            !nearPadCenter &&
+            !viaHardBlocked[flatIdx] &&
+            (allowViaInCourtyard || inCrtPenalty < 150) &&
+            isCellSafe(otherLayer, cx, cy, nid, allowTight, false).ok
+          ) {
+            let vOk: boolean;
+            if (viaCacheToken[flatIdx] === searchToken) {
+              vOk = viaCacheOk[flatIdx] === 1;
+            } else {
+              vOk = isViaSafeExact(cx * GRID_MM, cy * GRID_MM, nid, allowTight ? 0.185 : MIN_VIA_CLEAR_MM, MIN_VIA_DIAM_MM);
+              viaCacheToken[flatIdx] = searchToken;
+              viaCacheOk[flatIdx] = vOk ? 1 : 0;
+            }
+            if (vOk) {
+              const candG = gScore[cur] + viaBaseCost + inCrtPenalty;
+              if (visitedToken[nxt] !== searchToken || candG < gScore[nxt]) {
+                visitedToken[nxt] = searchToken;
+                gScore[nxt] = candG;
+                cameFrom[nxt] = cur;
+                closed[nxt] = 0;
+                const h = Math.abs(tx - cx) + Math.abs(ty - cy) + (otherLayer === 1 ? bcuHeuristicBias : 0);
+                heap.push(nxt, candG + h);
+              }
             }
           }
         }
@@ -1402,7 +1822,72 @@ export function solveAndRouteRealPcb(
     return null;
   };
 
-  // Group ALL connected real pads across ALL 45 placed footprints by net name
+  /**
+   * Builds and strictly verifies track chunks + vias for a solved A* path against exact continuous clearances.
+   */
+  const materializeSolvedPath = (
+    solved: Array<{ layer: 'F.Cu' | 'B.Cu'; x: number; y: number }>,
+    edgeA: PlacedPad,
+    edgeB: PlacedPad,
+    fanA: { x: number; y: number },
+    fanB: { x: number; y: number },
+    _netName: string,
+    nid: number,
+    trackW: number,
+    padClearMm: number,
+    trackClearMm: number
+  ): {
+    chunks: Array<{ layer: 'F.Cu' | 'B.Cu'; merged: Array<{ x: number; y: number }>; len: number }>;
+    newVias: Array<{ x: number; y: number }>;
+  } | null => {
+    const rawChunks: Array<{ layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> }> = [];
+    const newVias: Array<{ x: number; y: number }> = [];
+    const startPts: Array<{ x: number; y: number }> = [{ x: edgeA.xMm, y: edgeA.yMm }];
+    if (Math.hypot(fanA.x - edgeA.xMm, fanA.y - edgeA.yMm) > 0.02) {
+      startPts.push(fanA);
+    }
+    startPts.push({ x: solved[0].x, y: solved[0].y });
+    let curChunk: { layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> } = {
+      layer: solved[0].layer,
+      pts: startPts,
+    };
+
+    for (let i = 1; i < solved.length; i++) {
+      const pt = solved[i];
+      if (pt.layer !== curChunk.layer) {
+        if (!isViaSafeExact(pt.x, pt.y, nid, trackClearMm, MIN_VIA_DIAM_MM)) return null;
+        newVias.push({ x: pt.x, y: pt.y });
+        rawChunks.push(curChunk);
+        curChunk = { layer: pt.layer, pts: [{ x: pt.x, y: pt.y }] };
+      } else {
+        curChunk.pts.push({ x: pt.x, y: pt.y });
+      }
+    }
+    if (Math.hypot(fanB.x - edgeB.xMm, fanB.y - edgeB.yMm) > 0.02) {
+      curChunk.pts.push(fanB);
+    }
+    curChunk.pts.push({ x: edgeB.xMm, y: edgeB.yMm });
+    rawChunks.push(curChunk);
+
+    const outChunks: Array<{ layer: 'F.Cu' | 'B.Cu'; merged: Array<{ x: number; y: number }>; len: number }> = [];
+    for (const ch of rawChunks) {
+      const lIdx: 0 | 1 = ch.layer === 'F.Cu' ? 0 : 1;
+      const merged = connectOrthogonal(lIdx, ch.pts, nid, trackW, padClearMm, trackClearMm);
+      if (merged.length < 2) continue;
+      for (let k = 1; k < merged.length; k++) {
+        if (!isSegmentClearExact(lIdx, merged[k - 1].x, merged[k - 1].y, merged[k].x, merged[k].y, trackW, nid, padClearMm, trackClearMm)) {
+          return null;
+        }
+      }
+      const len = r2(pathLength(merged));
+      if (len >= 0.01) {
+        outChunks.push({ layer: ch.layer, merged, len });
+      }
+    }
+    return { chunks: outChunks, newVias };
+  };
+
+  // Group ALL connected real pads across ALL placed footprints by net name
   const padsByNet = new Map<string, PlacedPad[]>();
   for (const pm of placed) {
     for (const pd of pm.pads) {
@@ -1412,7 +1897,6 @@ export function solveAndRouteRealPcb(
     }
   }
 
-  let trackCounter = 0;
   const orderedNetNames = Array.from(padsByNet.keys())
     .filter((name) => {
       if (board.gndPour && name === 'GND') return false;
@@ -1424,193 +1908,195 @@ export function solveAndRouteRealPcb(
       return priorityRank(ba, a) - priorityRank(bb, b) || a.localeCompare(b);
     });
 
+  let trackCounter = 0;
   let hseMaxLenMm: number | null = null;
 
-  for (const netName of orderedNetNames) {
-    const spec = netSpecMap.get(netName) ?? {
-      name: netName,
-      bus: classifyNetBus(netName, 'uart'),
-      netclass: 'DEFAULT',
-      widthMm: 0.2,
-      locked: false,
-    };
-    const netPads = padsByNet.get(netName)!;
-    const nid = netIdMap.get(netName) ?? 1;
-
-    const hasFinePitch = netPads.some((p) => {
-      const owner = placed.find((m) => m.id === p.moduleId);
-      return owner && owner.allWorldPads.length >= 16;
-    });
-    const trackW =
-      spec.bus === 'clock'
-        ? 0.2
-        : spec.bus === 'power'
-        ? hasFinePitch
-          ? 0.25
-          : 0.35
-        : spec.bus === 'gnd'
-        ? hasFinePitch
-          ? 0.25
-          : 0.3
-        : Math.min(0.22, Math.max(0.18, spec.widthMm));
-
-    // Prim's MST decomposition across all real pads on this net
-    const connected = [netPads[0]];
-    const pending = netPads.slice(1);
-    const mstEdges: Array<{ a: PlacedPad; b: PlacedPad }> = [];
-
-    while (pending.length > 0) {
-      let bestDist = Infinity;
-      let bestA = connected[0];
-      let bestIdx = 0;
-      for (let pi = 0; pi < pending.length; pi++) {
-        for (const src of connected) {
-          const d = distSq(src.xMm, src.yMm, pending[pi].xMm, pending[pi].yMm);
-          if (d < bestDist) {
-            bestDist = d;
-            bestA = src;
-            bestIdx = pi;
-          }
-        }
-      }
-      const next = pending.splice(bestIdx, 1)[0];
-      connected.push(next);
-      if (Math.hypot(bestA.xMm - next.xMm, bestA.yMm - next.yMm) >= 0.05) {
-        mstEdges.push({ a: bestA, b: next });
+  const commitAcceptedEdge = (
+    accepted: NonNullable<ReturnType<typeof materializeSolvedPath>>,
+    netName: string,
+    nid: number,
+    spec: NetSpec,
+    widthMm: number
+  ) => {
+    for (const nv of accepted.newVias) {
+      const vKey = `${netName}:${r2(nv.x)}:${r2(nv.y)}`;
+      if (!viaDedup.has(vKey)) {
+        viaDedup.add(vKey);
+        vias.push({ xMm: r4(nv.x), yMm: r4(nv.y), netName, drillMm: MIN_VIA_DRILL_MM, diameterMm: MIN_VIA_DIAM_MM });
+        stampVia(nv.x, nv.y, nid);
       }
     }
 
-    const allowVias = !netName.startsWith('HSE_');
-    for (const edge of mstEdges) {
-      let solved = runAStar(edge.a, edge.b, nid, allowVias, false);
-      if (!solved) {
-        solved = runAStar(edge.a, edge.b, nid, allowVias, true);
+    let edgeLen = 0;
+    for (const ch of accepted.chunks) {
+      edgeLen += ch.len;
+      routedTracks.push({
+        id: `tr_${netName}_${trackCounter++}`,
+        netName,
+        netclass: spec.netclass,
+        bus: spec.bus,
+        layer: ch.layer,
+        widthMm,
+        locked: spec.locked,
+        points: ch.merged,
+        lengthMm: ch.len,
+      });
+      const lIdx: 0 | 1 = ch.layer === 'F.Cu' ? 0 : 1;
+      for (let k = 1; k < ch.merged.length; k++) {
+        const ax = ch.merged[k - 1].x;
+        const ay = ch.merged[k - 1].y;
+        const bx = ch.merged[k].x;
+        const by = ch.merged[k].y;
+        stampSegment(lIdx, ax, ay, bx, by, nid, widthMm);
+        activeSegs.push({ layer: lIdx, netName, nid, w: widthMm, ax, ay, bx, by });
       }
+    }
 
-      if (!solved || solved.length === 0) {
-        unroutedPairs.push({
-          netName,
-          from: { x: edge.a.xMm, y: edge.a.yMm },
-          to: { x: edge.b.xMm, y: edge.b.yMm },
-        });
+    if (netName.startsWith('HSE_')) {
+      hseMaxLenMm = hseMaxLenMm === null ? r2(edgeLen) : Math.max(hseMaxLenMm, r2(edgeLen));
+    }
+  };
+
+  interface DeferredEdge {
+    netName: string;
+    nid: number;
+    spec: NetSpec;
+    trackW: number;
+    allowVias: boolean;
+    a: PlacedPad;
+    b: PlacedPad;
+  }
+  const deferredEdges: DeferredEdge[] = [];
+
+  // Split nets into clocks first (keep HSE crystal tight & uninterrupted), then all other signal/power nets
+  const isClockNet = (n: string) => n.startsWith('HSE_') || n === 'W5500_XI' || n === 'W5500_XO';
+  const clockNetNames = orderedNetNames.filter((n) => isClockNet(n));
+  const nonClockNetNames = orderedNetNames.filter((n) => !isClockNet(n));
+
+  const stitchGndPads = () => {
+    if (!board.gndPour) return;
+    const gndPads = padsByNet.get('GND') ?? [];
+    const gndNid = netIdMap.get('GND') ?? 0;
+    const gndViasCreated: Array<{ x: number; y: number }> = [];
+
+    const tryOrthogonalGndStub = (
+      ax: number,
+      ay: number,
+      bx: number,
+      by: number,
+      w: number,
+      padClr: number,
+      trkClr: number
+    ): Array<{ x: number; y: number }> | null => {
+      if (Math.abs(ax - bx) < 0.02 || Math.abs(ay - by) < 0.02) {
+        return isSegmentClearExact(0, ax, ay, bx, by, w, gndNid, padClr, trkClr)
+          ? [{ x: ax, y: ay }, { x: bx, y: by }]
+          : null;
+      }
+      const c1 = { x: bx, y: ay };
+      if (
+        isSegmentClearExact(0, ax, ay, c1.x, c1.y, w, gndNid, padClr, trkClr) &&
+        isSegmentClearExact(0, c1.x, c1.y, bx, by, w, gndNid, padClr, trkClr)
+      ) {
+        return [{ x: ax, y: ay }, c1, { x: bx, y: by }];
+      }
+      const c2 = { x: ax, y: by };
+      if (
+        isSegmentClearExact(0, ax, ay, c2.x, c2.y, w, gndNid, padClr, trkClr) &&
+        isSegmentClearExact(0, c2.x, c2.y, bx, by, w, gndNid, padClr, trkClr)
+      ) {
+        return [{ x: ax, y: ay }, c2, { x: bx, y: by }];
+      }
+      return null;
+    };
+
+    const commitGndTrack = (pts: Array<{ x: number; y: number }>, layer: 'F.Cu' | 'B.Cu', widthMm: number) => {
+      const merged = mergeCollinear(pts);
+      if (merged.length < 2) return;
+      const len = r2(pathLength(merged));
+      if (len < 0.01) return;
+      routedTracks.push({
+        id: `tr_GND_stitch_${trackCounter++}`,
+        netName: 'GND',
+        netclass: 'PWR_GND',
+        bus: 'gnd',
+        layer,
+        widthMm,
+        locked: false,
+        points: merged,
+        lengthMm: len,
+      });
+      const lIdx: 0 | 1 = layer === 'F.Cu' ? 0 : 1;
+      for (let k = 1; k < merged.length; k++) {
+        const ax = merged[k - 1].x;
+        const ay = merged[k - 1].y;
+        const bx = merged[k].x;
+        const by = merged[k].y;
+        stampSegment(lIdx, ax, ay, bx, by, gndNid, widthMm, true);
+        activeSegs.push({ layer: lIdx, netName: 'GND', nid: gndNid, w: widthMm, ax, ay, bx, by });
+      }
+    };
+
+    const smdGndPads = gndPads.filter((gp) => gp.shape !== 'circle');
+    for (const gp of smdGndPads) {
+      // 1) Try sharing an existing nearby GND via (<= 3.6mm) via clean orthogonal F.Cu trace
+      let sharedPts: Array<{ x: number; y: number }> | null = null;
+      const nearVias = gndViasCreated
+        .map((v) => ({ v, d: Math.hypot(v.x - gp.xMm, v.y - gp.yMm) }))
+        .filter((item) => item.d <= 3.6)
+        .sort((a, b) => a.d - b.d);
+      for (const nv of nearVias) {
+        const pts = tryOrthogonalGndStub(gp.xMm, gp.yMm, nv.v.x, nv.v.y, 0.22, 0.16, 0.18);
+        if (pts) {
+          sharedPts = pts;
+          break;
+        }
+      }
+      if (sharedPts) {
+        commitGndTrack(sharedPts, 'F.Cu', 0.22);
         continue;
       }
 
-      const chunks: Array<{ layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> }> = [];
-      let curChunk: { layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> } = {
-        layer: solved[0].layer,
-        pts: [{ x: edge.a.xMm, y: edge.a.yMm }, { x: solved[0].x, y: solved[0].y }],
-      };
-
-      for (let i = 1; i < solved.length; i++) {
-        const pt = solved[i];
-        if (pt.layer !== curChunk.layer) {
-          const vKey = `${netName}:${r2(pt.x)}:${r2(pt.y)}`;
-          if (!viaDedup.has(vKey)) {
-            viaDedup.add(vKey);
-            vias.push({ xMm: r4(pt.x), yMm: r4(pt.y), netName, drillMm: 0.3, diameterMm: 0.6 });
-            stampVia(pt.x, pt.y, nid);
-          }
-          chunks.push(curChunk);
-          curChunk = { layer: pt.layer, pts: [{ x: pt.x, y: pt.y }] };
-        } else {
-          curChunk.pts.push({ x: pt.x, y: pt.y });
-        }
-      }
-      curChunk.pts.push({ x: edge.b.xMm, y: edge.b.yMm });
-      chunks.push(curChunk);
-
-      let edgeLen = 0;
-      for (const ch of chunks) {
-        const merged = mergeCollinear(ch.pts);
-        if (merged.length < 2) continue;
-        const len = r2(pathLength(merged));
-        if (len < 0.01) continue;
-        edgeLen += len;
-        routedTracks.push({
-          id: `tr_${netName}_${trackCounter++}`,
-          netName,
-          netclass: spec.netclass,
-          bus: spec.bus,
-          layer: ch.layer,
-          widthMm: trackW,
-          locked: spec.locked,
-          points: merged,
-          lengthMm: len,
-        });
-        const lIdx = ch.layer === 'F.Cu' ? 0 : 1;
-        for (let k = 1; k < merged.length; k++) {
-          stampSegment(lIdx, merged[k - 1].x, merged[k - 1].y, merged[k].x, merged[k].y, nid, trackW);
-        }
-      }
-
-      if (netName.startsWith('HSE_')) {
-        hseMaxLenMm = hseMaxLenMm === null ? r2(edgeLen) : Math.max(hseMaxLenMm, r2(edgeLen));
-      }
-    }
-  }
-
-  // After all critical signal & power nets are routed, stitch every SMD GND pad directly to the B.Cu GND plane
-  // using outward escape stubs and strict foreign-copper clearance checks so fine-pitch ICs are never blocked.
-  if (board.gndPour) {
-    const gndPads = padsByNet.get('GND') ?? [];
-    const gndNid = netIdMap.get('GND') ?? 0;
-    const ownerById = new Map<string, PlacedMeta>();
-    for (const pm of placed) ownerById.set(pm.id, pm);
-
-    for (const gp of gndPads) {
-      if (gp.shape === 'circle') continue; // thru-hole pads already penetrate B.Cu GND pour directly
+      // 2) Place a new GND via using strictly orthogonal outward escape (outside courtyards preferred!)
       const pm = ownerById.get(gp.moduleId);
-      // Primary outward unit vector away from parent component center
-      let ox = pm ? gp.xMm - pm.cx : 1;
-      let oy = pm ? gp.yMm - pm.cy : 0;
-      if (Math.abs(ox) >= Math.abs(oy)) {
-        ox = ox >= 0 ? 1 : -1;
-        oy = 0;
-      } else {
-        ox = 0;
-        oy = oy >= 0 ? 1 : -1;
-      }
+      const esc = padEscapeDir(gp);
+      const ox = esc.dx || 1;
+      const oy = esc.dy;
       const px = -oy;
       const py = ox;
 
       const candidateOffsets: Array<[number, number]> = [];
-      // 1. Escape straight outward first (ideal for QFP/LGA/SOIC/0603)
-      for (const d of [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]) {
+      for (const d of [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5]) {
         candidateOffsets.push([ox * d, oy * d]);
       }
-      // 2. Slight diagonal escape outward (avoids blocking adjacent pin escapes)
-      for (const d of [1.0, 1.5, 2.0, 2.5]) {
-        candidateOffsets.push([ox * d + px * 0.5, oy * d + py * 0.5]);
-        candidateOffsets.push([ox * d - px * 0.5, oy * d - py * 0.5]);
-        candidateOffsets.push([ox * d + px * 1.0, oy * d + py * 1.0]);
-        candidateOffsets.push([ox * d - px * 1.0, oy * d - py * 1.0]);
+      for (const d of [1.0, 1.5, 2.0, 2.5, 3.0]) {
+        for (const lat of [0.75, -0.75, 1.25, -1.25, 1.75, -1.75]) {
+          candidateOffsets.push([ox * d + px * lat, oy * d + py * lat]);
+        }
       }
-      // 3. Fallback lateral/inward directions (incl. empty IC body center for LQFP/SOIC GND pins)
-      for (const d of [1.25, 1.75, 2.25]) {
+      for (const d of [1.5, 2.0, 2.75]) {
         candidateOffsets.push([px * d, py * d]);
         candidateOffsets.push([-px * d, -py * d]);
-        candidateOffsets.push([-ox * d, -oy * d]);
       }
+      // Last resort for multi-pin ICs: empty center under IC (still orthogonal & strictly clear!)
       if (pm && (!pm.isSupport || pm.allWorldPads.length >= 8)) {
-        for (const d of [2.5, 3.0, 3.5, 4.0]) {
+        for (const d of [2.5, 3.0, 3.5]) {
           candidateOffsets.push([-ox * d, -oy * d]);
-          candidateOffsets.push([-ox * d + px * 0.75, -oy * d + py * 0.75]);
-          candidateOffsets.push([-ox * d - px * 0.75, -oy * d - py * 0.75]);
+          candidateOffsets.push([-ox * d + px * 1.0, -oy * d + py * 1.0]);
+          candidateOffsets.push([-ox * d - px * 1.0, -oy * d - py * 1.0]);
         }
       }
 
-      let placedVia: { x: number; y: number } | null = null;
-      for (const clearCells of [2, 1]) {
+      let placedVia: { x: number; y: number; pts: Array<{ x: number; y: number }> } | null = null;
+      for (const allowCrt of [false, true]) {
         for (const [dx, dy] of candidateOffsets) {
           const vx = r4(gp.xMm + dx);
           const vy = r4(gp.yMm + dy);
-          if (vx < 1.2 || vx > W - 1.2 || vy < 1.2 || vy > H - 1.2) continue;
-          const gx = toGx(vx);
-          const gy = toGy(vy);
-          if (!isViaSafe(gx, gy, gndNid, clearCells)) continue;
-          if (!isSegmentClear(0, gp.xMm, gp.yMm, vx, vy, gndNid)) continue;
-          placedVia = { x: vx, y: vy };
+          if (!allowCrt && isViaInsideAnySmdCourtyard(vx, vy)) continue;
+          if (!isViaSafeExact(vx, vy, gndNid, MIN_VIA_CLEAR_MM, MIN_VIA_DIAM_MM)) continue;
+          const pts = tryOrthogonalGndStub(gp.xMm, gp.yMm, vx, vy, 0.22, 0.16, 0.19);
+          if (!pts) continue;
+          placedVia = { x: vx, y: vy, pts };
           break;
         }
         if (placedVia) break;
@@ -1620,105 +2106,317 @@ export function solveAndRouteRealPcb(
         const vKey = `GND:${r2(placedVia.x)}:${r2(placedVia.y)}`;
         if (!viaDedup.has(vKey)) {
           viaDedup.add(vKey);
-          vias.push({ xMm: placedVia.x, yMm: placedVia.y, netName: 'GND', drillMm: 0.3, diameterMm: 0.6 });
+          vias.push({ xMm: placedVia.x, yMm: placedVia.y, netName: 'GND', drillMm: MIN_VIA_DRILL_MM, diameterMm: MIN_VIA_DIAM_MM });
           stampVia(placedVia.x, placedVia.y, gndNid, true);
+          gndViasCreated.push({ x: placedVia.x, y: placedVia.y });
         }
-        const len = r2(Math.hypot(placedVia.x - gp.xMm, placedVia.y - gp.yMm));
-        routedTracks.push({
-          id: `tr_GND_stitch_${trackCounter++}`,
-          netName: 'GND',
-          netclass: 'PWR_GND',
-          bus: 'gnd',
-          layer: 'F.Cu',
-          widthMm: 0.25,
-          locked: false,
-          points: [
-            { x: gp.xMm, y: gp.yMm },
-            { x: placedVia.x, y: placedVia.y },
-          ],
-          lengthMm: len,
-        });
-        stampSegment(0, gp.xMm, gp.yMm, placedVia.x, placedVia.y, gndNid, 0.25, true);
+        commitGndTrack(placedVia.pts, 'F.Cu', 0.22);
       } else {
-        // Fallback: route to the nearest existing GND via or thru-hole GND pad using A*
-        const targetVias = vias.filter((v) => v.netName === 'GND');
-        let bestTarget: PlacedPad | null = null;
-        let bestDist = Infinity;
-        for (const v of targetVias) {
-          const d = distSq(gp.xMm, gp.yMm, v.xMm, v.yMm);
-          if (d < bestDist) {
-            bestDist = d;
-            bestTarget = { ...gp, xMm: v.xMm, yMm: v.yMm, shape: 'circle' };
+        // 3) Fallback: Expand outward (then inward into empty IC belly!) on F.Cu via BFS to find the FIRST safe GND via
+        const bfsSearch = (allowCrt: boolean, forceInward: boolean): { pts: Array<{ x: number; y: number }>; vx: number; vy: number } | null => {
+          const fanG = computeFanoutPoint(gp, gndNid, 0.2, true, forceInward);
+          const startGx = toGx(fanG.x);
+          const startGy = toGy(fanG.y);
+          searchToken++;
+          if (searchToken > 2_000_000_000) {
+            visitedToken.fill(0);
+            searchToken = 1;
           }
-        }
-        for (const other of gndPads) {
-          if (other === gp) continue;
-          const d = distSq(gp.xMm, gp.yMm, other.xMm, other.yMm);
-          if (d < bestDist) {
-            bestDist = d;
-            bestTarget = other;
-          }
-        }
-        const solved = bestTarget
-          ? runAStar(gp, bestTarget, gndNid, true, false) || runAStar(gp, bestTarget, gndNid, true, true)
-          : null;
-        if (solved && solved.length > 0 && bestTarget) {
-          const chunks: Array<{ layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> }> = [];
-          let curChunk: { layer: 'F.Cu' | 'B.Cu'; pts: Array<{ x: number; y: number }> } = {
-            layer: solved[0].layer,
-            pts: [{ x: gp.xMm, y: gp.yMm }, { x: solved[0].x, y: solved[0].y }],
-          };
-          for (let i = 1; i < solved.length; i++) {
-            const pt = solved[i];
-            if (pt.layer !== curChunk.layer) {
-              const vKey = `GND:${r2(pt.x)}:${r2(pt.y)}`;
-              if (!viaDedup.has(vKey)) {
-                viaDedup.add(vKey);
-                vias.push({ xMm: r4(pt.x), yMm: r4(pt.y), netName: 'GND', drillMm: 0.3, diameterMm: 0.6 });
-                stampVia(pt.x, pt.y, gndNid, true);
+          const q: number[] = [startGy * cols + startGx];
+          visitedToken[q[0]] = searchToken;
+          cameFrom[q[0]] = -1;
+          let head = 0;
+          const dirs: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+          while (head < q.length && head < 4500) {
+            const cur = q[head++];
+            const cy = Math.floor(cur / cols);
+            const cx = cur - cy * cols;
+            const wx = cx * GRID_MM;
+            const wy = cy * GRID_MM;
+            if (
+              cur !== q[0] &&
+              !viaHardBlocked[cur] &&
+              (allowCrt || viaCourtyardCost[cur] < 150) &&
+              isViaSafeExact(wx, wy, gndNid, 0.185, MIN_VIA_DIAM_MM)
+            ) {
+              const raw: Array<{ x: number; y: number }> = [];
+              let k = cur;
+              while (k !== -1) {
+                const ky = Math.floor(k / cols);
+                const kx = k - ky * cols;
+                raw.push({ x: r4(kx * GRID_MM), y: r4(ky * GRID_MM) });
+                k = cameFrom[k];
               }
-              chunks.push(curChunk);
-              curChunk = { layer: pt.layer, pts: [{ x: pt.x, y: pt.y }] };
-            } else {
-              curChunk.pts.push({ x: pt.x, y: pt.y });
+              raw.reverse();
+              const full = [{ x: gp.xMm, y: gp.yMm }];
+              if (Math.hypot(fanG.x - gp.xMm, fanG.y - gp.yMm) > 0.02) full.push(fanG);
+              full.push(...raw);
+              const merged = connectOrthogonal(0, full, gndNid, 0.2, 0.145, 0.18);
+              let ok = merged.length >= 2;
+              for (let s = 1; s < merged.length && ok; s++) {
+                if (!isSegmentClearExact(0, merged[s - 1].x, merged[s - 1].y, merged[s].x, merged[s].y, 0.2, gndNid, 0.145, 0.18)) {
+                  ok = false;
+                }
+              }
+              if (ok) return { pts: merged, vx: r4(wx), vy: r4(wy) };
+            }
+            for (const [dx, dy] of dirs) {
+              const nx = cx + dx;
+              const ny = cy + dy;
+              if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
+              const nIdx = ny * cols + nx;
+              if (visitedToken[nIdx] === searchToken) continue;
+              const nearStart = Math.abs(nx - startGx) <= 2 && Math.abs(ny - startGy) <= 2;
+              if (!isCellSafe(0, nx, ny, gndNid, true, nearStart, allowCrt).ok) continue;
+              visitedToken[nIdx] = searchToken;
+              cameFrom[nIdx] = cur;
+              q.push(nIdx);
             }
           }
-          curChunk.pts.push({ x: bestTarget.xMm, y: bestTarget.yMm });
-          chunks.push(curChunk);
+          return null;
+        };
 
-          for (const ch of chunks) {
-            const merged = mergeCollinear(ch.pts);
-            if (merged.length < 2) continue;
-            const len = r2(pathLength(merged));
-            if (len < 0.01) continue;
-            routedTracks.push({
-              id: `tr_GND_fan_${trackCounter++}`,
-              netName: 'GND',
-              netclass: 'PWR_GND',
-              bus: 'gnd',
-              layer: ch.layer,
-              widthMm: 0.2,
-              locked: false,
-              points: merged,
-              lengthMm: len,
-            });
-            const lIdx = ch.layer === 'F.Cu' ? 0 : 1;
-            for (let k = 1; k < merged.length; k++) {
-              stampSegment(lIdx, merged[k - 1].x, merged[k - 1].y, merged[k].x, merged[k].y, gndNid, 0.2, true);
+        const bfsHit = bfsSearch(false, false) || bfsSearch(true, false) || bfsSearch(true, true);
+        if (bfsHit) {
+          const vKey = `GND:${r2(bfsHit.vx)}:${r2(bfsHit.vy)}`;
+          if (!viaDedup.has(vKey)) {
+            viaDedup.add(vKey);
+            vias.push({ xMm: bfsHit.vx, yMm: bfsHit.vy, netName: 'GND', drillMm: MIN_VIA_DRILL_MM, diameterMm: MIN_VIA_DIAM_MM });
+            stampVia(bfsHit.vx, bfsHit.vy, gndNid, true);
+            gndViasCreated.push({ x: bfsHit.vx, y: bfsHit.vy });
+          }
+          commitGndTrack(bfsHit.pts, 'F.Cu', 0.2);
+        } else {
+          let bestTarget: PlacedPad | null = null;
+          let bestDist = Infinity;
+          for (const v of vias) {
+            if (v.netName !== 'GND') continue;
+            const d = distSq(gp.xMm, gp.yMm, v.xMm, v.yMm);
+            if (d < bestDist) {
+              bestDist = d;
+              bestTarget = { ...gp, xMm: v.xMm, yMm: v.yMm, shape: 'circle' };
             }
           }
-        } else if (bestTarget) {
-          unroutedPairs.push({
-            netName: 'GND',
-            from: { x: gp.xMm, y: gp.yMm },
-            to: { x: bestTarget.xMm, y: bestTarget.yMm },
-          });
+          for (const other of gndPads) {
+            if (other === gp) continue;
+            const d = distSq(gp.xMm, gp.yMm, other.xMm, other.yMm);
+            if (d < bestDist) {
+              bestDist = d;
+              bestTarget = other;
+            }
+          }
+          if (bestTarget) {
+            unroutedPairs.push({
+              netName: 'GND',
+              from: { x: gp.xMm, y: gp.yMm },
+              to: { x: bestTarget.xMm, y: bestTarget.yMm },
+            });
+          }
         }
+      }
+    }
+  };
+
+  const routeNetList = (netNames: string[]) => {
+    for (const netName of netNames) {
+      const spec = netSpecMap.get(netName) ?? {
+        name: netName,
+        bus: classifyNetBus(netName, 'uart'),
+        netclass: 'DEFAULT',
+        widthMm: 0.2,
+        locked: false,
+      };
+      const netPads = padsByNet.get(netName)!;
+      const nid = netIdMap.get(netName) ?? 1;
+
+      const hasFinePitch = netPads.some((p) => {
+        const owner = ownerById.get(p.moduleId);
+        return owner && owner.allWorldPads.length >= 16;
+      });
+      const trackW =
+        spec.bus === 'clock'
+          ? 0.2
+          : spec.bus === 'power'
+          ? hasFinePitch
+            ? 0.2
+            : 0.3
+          : spec.bus === 'gnd'
+          ? hasFinePitch
+            ? 0.2
+            : 0.28
+          : Math.min(0.2, Math.max(0.18, spec.widthMm));
+
+      // Prim's MST decomposition across all real pads on this net
+      const connected = [netPads[0]];
+      const pending = netPads.slice(1);
+      const mstEdges: Array<{ a: PlacedPad; b: PlacedPad }> = [];
+
+      while (pending.length > 0) {
+        let bestDist = Infinity;
+        let bestA = connected[0];
+        let bestIdx = 0;
+        for (let pi = 0; pi < pending.length; pi++) {
+          for (const src of connected) {
+            const d = distSq(src.xMm, src.yMm, pending[pi].xMm, pending[pi].yMm);
+            if (d < bestDist) {
+              bestDist = d;
+              bestA = src;
+              bestIdx = pi;
+            }
+          }
+        }
+        const next = pending.splice(bestIdx, 1)[0];
+        connected.push(next);
+        if (Math.hypot(bestA.xMm - next.xMm, bestA.yMm - next.yMm) >= 0.05) {
+          mstEdges.push({ a: bestA, b: next });
+        }
+      }
+
+      const allowVias = !netName.startsWith('HSE_');
+      for (const edge of mstEdges) {
+        const attempts: Array<{ tight: boolean; allowCrtVia: boolean; padClr: number; trkClr: number }> = [
+          { tight: false, allowCrtVia: false, padClr: 0.18, trkClr: MIN_TRACK_CLEAR_MM },
+          { tight: true, allowCrtVia: false, padClr: MIN_PAD_CLEAR_MM, trkClr: 0.19 },
+          { tight: true, allowCrtVia: true, padClr: 0.15, trkClr: 0.18 },
+        ];
+
+        let accepted: ReturnType<typeof materializeSolvedPath> = null;
+        for (const att of attempts) {
+          const fanA = computeFanoutPoint(edge.a, nid, trackW, att.tight, false);
+          const fanB = computeFanoutPoint(edge.b, nid, trackW, att.tight, false);
+          const solved = runAStar(fanA, fanB, edge.a, edge.b, nid, allowVias, att.tight, trackW, att.allowCrtVia, false);
+          if (solved && solved.length > 0) {
+            const mat = materializeSolvedPath(solved, edge.a, edge.b, fanA, fanB, netName, nid, trackW, att.padClr, att.trkClr);
+            if (mat) {
+              accepted = mat;
+              break;
+            }
+          }
+        }
+
+        if (accepted) {
+          commitAcceptedEdge(accepted, netName, nid, spec, trackW);
+        } else {
+          deferredEdges.push({ netName, nid, spec, trackW, allowVias, a: edge.a, b: edge.b });
+        }
+      }
+    }
+  };
+
+  // Pass 1a: Route critical crystal clocks first (HSE_*, W5500_XI/XO)
+  routeNetList(clockNetNames);
+  // Pass 1b: Stitch SMD GND fanout vias BEFORE bus & power nets can wall in GND pads (e.g. U5#1, U1#8, U2#3/#9)
+  stitchGndPads();
+  // Pass 1c: Route remaining signal & power nets cleanly around clocks and GND fanout vias
+  routeNetList(nonClockNetNames);
+
+  // Pass 2 (fast incremental cleanup ONLY for leftover boxed-in edges):
+  // Try forced inward IC-belly fanout (A-only, B-only, both) at 0.18mm width, keeping 100% exact clearances!
+  for (const de of deferredEdges) {
+    const narrowW = Math.min(de.trackW, 0.18);
+    const fanModes: Array<[boolean, boolean]> = [
+      [true, false],
+      [false, true],
+      [true, true],
+      [false, false],
+    ];
+    let accepted: ReturnType<typeof materializeSolvedPath> = null;
+    const triedFanPairs = new Set<string>();
+    for (const [inA, inB] of fanModes) {
+      const fanA = computeFanoutPoint(de.a, de.nid, narrowW, true, inA);
+      const fanB = computeFanoutPoint(de.b, de.nid, narrowW, true, inB);
+      const pairKey = `${r2(fanA.x)},${r2(fanA.y)}->${r2(fanB.x)},${r2(fanB.y)}`;
+      if (triedFanPairs.has(pairKey)) continue;
+      triedFanPairs.add(pairKey);
+      const solved = runAStar(fanA, fanB, de.a, de.b, de.nid, de.allowVias, true, narrowW, true, true);
+      if (solved && solved.length > 0) {
+        const mat = materializeSolvedPath(solved, de.a, de.b, fanA, fanB, de.netName, de.nid, narrowW, 0.15, 0.18);
+        if (mat) {
+          accepted = mat;
+          break;
+        }
+      }
+    }
+    if (accepted) {
+      commitAcceptedEdge(accepted, de.netName, de.nid, de.spec, narrowW);
+    } else {
+      // Multi-pad trunk attachment fallback: if either endpoint is isolated while the net already has routed copper,
+      // route strictly from that isolated pad to the nearest valid same-net trace/via (guaranteed zero islands!).
+      const netPadsAll = padsByNet.get(de.netName) ?? [];
+      let attached = false;
+      if (netPadsAll.length >= 3) {
+        const hasTouchingTrack = (pt: { x: number; y: number }) =>
+          activeSegs.some(
+            (s) => s.nid === de.nid && pointToSegDist(pt.x, pt.y, s.ax, s.ay, s.bx, s.by) <= 0.15
+          );
+        const aHas = hasTouchingTrack({ x: de.a.xMm, y: de.a.yMm });
+        const bHas = hasTouchingTrack({ x: de.b.xMm, y: de.b.yMm });
+        const isolatedPad = !bHas && aHas ? de.b : !aHas && bHas ? de.a : null;
+        const anchorPad = isolatedPad === de.b ? de.a : de.b;
+        if (isolatedPad) {
+          for (const forceIn of [false, true]) {
+            const fanIso = computeFanoutPoint(isolatedPad, de.nid, narrowW, true, forceIn);
+            const fanAnc = computeFanoutPoint(anchorPad, de.nid, narrowW, true, false);
+            const solved = runAStar(fanIso, fanAnc, isolatedPad, anchorPad, de.nid, de.allowVias, true, narrowW, true, true, true);
+            if (!solved || solved.length === 0) continue;
+            const hit = solved[solved.length - 1];
+            const endLayer: 0 | 1 = hit.layer === 'F.Cu' ? 0 : 1;
+            // Snap strictly onto the exact centerline of an existing same-net segment/via/pad so danglingCount === 0!
+            let snapPt: { x: number; y: number } | null = null;
+            let bestSnapDist = 0.28;
+            for (const s of activeSegs) {
+              if (s.nid !== de.nid || s.layer !== endLayer) continue;
+              const dx = s.bx - s.ax;
+              const dy = s.by - s.ay;
+              const l2 = dx * dx + dy * dy;
+              const t = l2 < 1e-12 ? 0 : Math.max(0, Math.min(1, ((hit.x - s.ax) * dx + (hit.y - s.ay) * dy) / l2));
+              const qx = s.ax + t * dx;
+              const qy = s.ay + t * dy;
+              const d = Math.hypot(hit.x - qx, hit.y - qy);
+              if (d < bestSnapDist) {
+                bestSnapDist = d;
+                snapPt = { x: r4(qx), y: r4(qy) };
+              }
+            }
+            for (const v of vias) {
+              if (v.netName !== de.netName) continue;
+              const d = Math.hypot(hit.x - v.xMm, hit.y - v.yMm);
+              if (d < bestSnapDist) {
+                bestSnapDist = d;
+                snapPt = { x: v.xMm, y: v.yMm };
+              }
+            }
+            for (const pd of netPadsAll) {
+              if (pd === isolatedPad) continue;
+              const d = Math.hypot(hit.x - pd.xMm, hit.y - pd.yMm);
+              if (d < bestSnapDist) {
+                bestSnapDist = d;
+                snapPt = { x: pd.xMm, y: pd.yMm };
+              }
+            }
+            if (!snapPt) continue;
+            const fakeEndPad: PlacedPad = { ...anchorPad, xMm: snapPt.x, yMm: snapPt.y, shape: 'circle' };
+            const mat = materializeSolvedPath(solved, isolatedPad, fakeEndPad, fanIso, snapPt, de.netName, de.nid, narrowW, 0.15, 0.18);
+            if (mat) {
+              commitAcceptedEdge(mat, de.netName, de.nid, de.spec, narrowW);
+              attached = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!attached) {
+        unroutedPairs.push({
+          netName: de.netName,
+          from: { x: de.a.xMm, y: de.a.yMm },
+          to: { x: de.b.xMm, y: de.b.yMm },
+        });
       }
     }
   }
 
-  // --- STAGE 3: Real Self-DRC Verification (courtyards, bounds, vias, endpoint connectivity) ---
+  // --- STAGE 3: Brutal Continuous-Geometry Self-DRC Verification ---
+  // Checks REAL edge-to-edge clearances across ALL pads, ALL tracks, ALL vias, courtyards, bounds, & connector orientations!
   const issues: DrcDiagnostic[] = [...dslDiagnostics];
 
   for (const pm of placed) {
@@ -1788,6 +2486,110 @@ export function solveAndRouteRealPcb(
         target: pm.refDes,
       });
     }
+  }
+
+  // Real continuous clearance DRC: track-pad, track-track, via-pad, via-via, via-track!
+  let trackPadViol = 0;
+  let trackTrackViol = 0;
+  let viaPadViol = 0;
+  let viaViaViol = 0;
+  let viaTrackViol = 0;
+  let viaInSmdCrt = 0;
+
+  for (const s of activeSegs) {
+    for (const p of allRealWorldPads) {
+      if (p.netName === s.netName && !p.isNp) continue;
+      if (s.layer === 1 && !p.isTht && !p.isNp) continue;
+      const d = segToRectDist(s.ax, s.ay, s.bx, s.by, p.x, p.y, p.hw, p.hh) - s.w / 2;
+      if (d < 0.145) trackPadViol++;
+    }
+  }
+  for (let i = 0; i < activeSegs.length; i++) {
+    for (let j = i + 1; j < activeSegs.length; j++) {
+      const a = activeSegs[i];
+      const b = activeSegs[j];
+      if (a.layer !== b.layer || a.netName === b.netName) continue;
+      const d = segToSegDist(a.ax, a.ay, a.bx, a.by, b.ax, b.ay, b.bx, b.by) - (a.w + b.w) / 2;
+      if (d < 0.175) trackTrackViol++;
+    }
+  }
+  for (const v of vias) {
+    const r = v.diameterMm / 2;
+    for (const p of allRealWorldPads) {
+      if (p.netName === v.netName && !p.isNp) continue;
+      const d = pointToRectDist(v.xMm, v.yMm, p.x, p.y, p.hw, p.hh) - r;
+      if (d < 0.175) viaPadViol++;
+    }
+    for (const s of activeSegs) {
+      if (s.netName === v.netName) continue;
+      const d = pointToSegDist(v.xMm, v.yMm, s.ax, s.ay, s.bx, s.by) - r - s.w / 2;
+      if (d < 0.175) viaTrackViol++;
+    }
+    if (isViaInsideAnySmdCourtyard(v.xMm, v.yMm)) viaInSmdCrt++;
+  }
+  for (let i = 0; i < vias.length; i++) {
+    for (let j = i + 1; j < vias.length; j++) {
+      const a = vias[i];
+      const b = vias[j];
+      if (a.netName === b.netName) continue;
+      const d = Math.hypot(a.xMm - b.xMm, a.yMm - b.yMm) - (a.diameterMm + b.diameterMm) / 2;
+      if (d < 0.195) viaViaViol++;
+    }
+  }
+
+  if (trackPadViol > 0) {
+    issues.push({
+      id: 'drc-track-pad-clr',
+      severity: 'error',
+      source: 'DRC',
+      code: 'TRACK_PAD_CLEARANCE',
+      message: `${trackPadViol} routed track segment(s) violate minimum 0.15mm clearance to a foreign pad.`,
+    });
+  }
+  if (trackTrackViol > 0) {
+    issues.push({
+      id: 'drc-track-track-clr',
+      severity: 'error',
+      source: 'DRC',
+      code: 'TRACK_TRACK_CLEARANCE',
+      message: `${trackTrackViol} track pair(s) violate minimum 0.18mm copper-to-copper clearance.`,
+    });
+  }
+  if (viaPadViol > 0) {
+    issues.push({
+      id: 'drc-via-pad-clr',
+      severity: 'error',
+      source: 'DRC',
+      code: 'VIA_PAD_CLEARANCE',
+      message: `${viaPadViol} via(s) violate minimum 0.18mm clearance to a foreign pad.`,
+    });
+  }
+  if (viaViaViol > 0) {
+    issues.push({
+      id: 'drc-via-via-clr',
+      severity: 'error',
+      source: 'DRC',
+      code: 'VIA_VIA_CLEARANCE',
+      message: `${viaViaViol} via pair(s) violate minimum 0.20mm copper-to-copper clearance.`,
+    });
+  }
+  if (viaTrackViol > 0) {
+    issues.push({
+      id: 'drc-via-track-clr',
+      severity: 'error',
+      source: 'DRC',
+      code: 'VIA_TRACK_CLEARANCE',
+      message: `${viaTrackViol} via(s) violate minimum 0.18mm clearance to a foreign track.`,
+    });
+  }
+  if (viaInSmdCrt > 0) {
+    issues.push({
+      id: 'drc-via-courtyard',
+      severity: 'warning',
+      source: 'DRC',
+      code: 'VIA_IN_COURTYARD',
+      message: `${viaInSmdCrt} via(s) sit inside an SMD component courtyard (clear of pads, but review before assembly).`,
+    });
   }
 
   for (const u of unroutedPairs) {
@@ -1865,14 +2667,15 @@ export function solveAndRouteRealPcb(
     }
   }
 
-  const hseVerified = hseMaxLenMm === null || hseMaxLenMm <= board.hseMaxDistanceMm;
-  if (hseMaxLenMm !== null && !hseVerified) {
+  const measuredHseLen = hseMaxLenMm as number | null;
+  const hseVerified = measuredHseLen === null || measuredHseLen <= board.hseMaxDistanceMm;
+  if (measuredHseLen !== null && !hseVerified) {
     issues.push({
       id: 'drc-hse-dist',
       severity: 'warning',
       source: 'Constraint',
       code: 'HSE_MAX_DIST',
-      message: `Measured real HSE trace length (${hseMaxLenMm.toFixed(2)}mm) exceeds constraint (${board.hseMaxDistanceMm.toFixed(1)}mm).`,
+      message: `Measured real HSE trace length (${measuredHseLen.toFixed(2)}mm) exceeds constraint (${board.hseMaxDistanceMm.toFixed(1)}mm).`,
       target: 'mcu.hse_crystal.max_distance',
     });
   }

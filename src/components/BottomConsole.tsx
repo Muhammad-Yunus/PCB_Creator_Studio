@@ -17,6 +17,8 @@ import type {
   BackendCapabilities,
   BottomPanelTab,
   ConsoleLogRecord,
+  ConstraintSolverReport,
+  CrossProbeSelection,
   PcbLayout,
   ProjectFileEntry,
 } from '../../shared/types.ts';
@@ -29,6 +31,9 @@ interface BottomConsoleProps {
   onToggleCollapse: () => void;
   logs: ConsoleLogRecord[];
   layout: PcbLayout;
+  constraintReport: ConstraintSolverReport;
+  crossProbe: CrossProbeSelection | null;
+  onCrossProbe: (sel: CrossProbeSelection) => void;
   files: ProjectFileEntry[];
   capabilities: BackendCapabilities | null;
   statusLine: string;
@@ -42,6 +47,9 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
   onToggleCollapse,
   logs,
   layout,
+  constraintReport,
+  crossProbe,
+  onCrossProbe,
   files,
   capabilities,
   statusLine,
@@ -49,8 +57,10 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [previewContent, setPreviewContent] = useState<string>('');
   const [previewError, setPreviewError] = useState<string>('');
+  const [solverView, setSolverView] = useState<'constraints' | 'parts'>('constraints');
 
   const issueCount = layout.issues.filter((i) => i.severity !== 'info').length;
+  const constraintAlertCount = constraintReport.failCount + constraintReport.warningCount;
   const outputLogs = logs.filter((l) => l.channel === 'output');
   const termLogs = logs.filter((l) => l.channel === 'terminal');
 
@@ -70,8 +80,12 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
     ? `SQLite: OK · IR (${capabilities.compiler})${
         capabilities.kicadCli
           ? ` · kicad-cli ${capabilities.kicadVersion ? `v${capabilities.kicadVersion}` : 'OK'}`
-          : ' · KiCad 10: Export Mode'
-      }${capabilities.atopile ? ' · atopile' : ''}`
+          : ' · KiCad: Export Mode'
+      }${
+        capabilities.atopile
+          ? ` · ato ${capabilities.atopileVersion ? `v${capabilities.atopileVersion}` : 'OK'}`
+          : ' · atopile: ^0.16.0'
+      }`
     : 'Connecting to backend…';
 
   return (
@@ -85,6 +99,14 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
               id: 'problems' as BottomPanelTab,
               label: issueCount > 0 ? `Problems (${issueCount})` : 'Problems',
               icon: AlertCircle,
+            },
+            {
+              id: 'constraints' as BottomPanelTab,
+              label:
+                constraintAlertCount > 0
+                  ? `Constraints (${constraintAlertCount})`
+                  : `Constraints (${constraintReport.passCount})`,
+              icon: CheckCircle2,
             },
             { id: 'telemetry' as BottomPanelTab, label: 'Metrics', icon: Activity },
             { id: 'files' as BottomPanelTab, label: `Project Files (${files.filter((f) => f.kind === 'file').length})`, icon: FolderOpen },
@@ -202,6 +224,147 @@ export const BottomConsole: React.FC<BottomConsoleProps> = ({
                     </div>
                   </div>
                 ))
+              )}
+            </div>
+          )}
+
+          {activeTab === 'constraints' && (
+            <div className="px-3.5 py-2 space-y-2 text-[11.5px]">
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-100">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSolverView('constraints')}
+                    className={`h-6 px-2 text-[11px] font-medium border ${
+                      solverView === 'constraints'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+                    }`}
+                  >
+                    Constraints ({constraintReport.constraints.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSolverView('parts')}
+                    className={`h-6 px-2 text-[11px] font-medium border ${
+                      solverView === 'parts'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900'
+                    }`}
+                  >
+                    Parts ({constraintReport.parts.length})
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[10.5px] tabular-nums">
+                  <span className="text-emerald-700">{constraintReport.passCount} pass</span>
+                  <span className="text-amber-700">{constraintReport.warningCount} warn</span>
+                  <span className="text-red-700">{constraintReport.failCount} fail</span>
+                </div>
+              </div>
+
+              {solverView === 'constraints' ? (
+                <div className="space-y-1">
+                  {constraintReport.constraints.map((c) => {
+                    const isActive =
+                      (crossProbe?.moduleId && crossProbe.moduleId === c.moduleId) ||
+                      (crossProbe?.atoPath && crossProbe.atoPath === c.atoPath);
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() =>
+                          onCrossProbe({
+                            moduleId: c.moduleId !== 'board' ? c.moduleId : undefined,
+                            atoPath: c.atoPath,
+                            source: 'constraints',
+                          })
+                        }
+                        className={`w-full text-left flex items-start gap-2 px-2 py-1 border transition-colors ${
+                          isActive
+                            ? 'bg-blue-50 border-blue-200'
+                            : 'bg-white border-transparent hover:bg-slate-50 border-b-slate-100'
+                        }`}
+                      >
+                        {c.status === 'fail' ? (
+                          <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
+                        ) : c.status === 'warning' ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-slate-900">{c.target}</span>
+                            <span className="font-mono text-[10.5px] text-purple-700">{c.expression}</span>
+                            {c.measured && (
+                              <span className="font-mono text-[10.5px] text-slate-500">[{c.measured}]</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-600">{c.detail}</div>
+                        </div>
+                        <span className="font-mono text-[10px] text-slate-400 shrink-0">{c.atoPath}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[11px] font-mono">
+                    <thead>
+                      <tr className="text-slate-400 border-b border-slate-200">
+                        <th className="py-1 pr-2 font-medium">Module</th>
+                        <th className="py-1 pr-2 font-medium">Ref</th>
+                        <th className="py-1 pr-2 font-medium">Value / MPN</th>
+                        <th className="py-1 pr-2 font-medium">Pkg</th>
+                        <th className="py-1 pr-2 font-medium">Bounds</th>
+                        <th className="py-1 pr-2 font-medium">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {constraintReport.parts.map((p) => {
+                        const isActive = crossProbe?.moduleId === p.moduleId;
+                        return (
+                          <tr
+                            key={p.id}
+                            onClick={() =>
+                              onCrossProbe({
+                                moduleId: p.moduleId,
+                                atoPath: p.atoPath,
+                                source: 'constraints',
+                              })
+                            }
+                            className={`border-b border-slate-100 cursor-pointer ${
+                              isActive ? 'bg-blue-50' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <td className="py-1 pr-2 text-slate-700">{p.moduleId}</td>
+                            <td className="py-1 pr-2 text-slate-500">{p.refPrefix}</td>
+                            <td className="py-1 pr-2 text-slate-900">{p.mpn || p.value}</td>
+                            <td className="py-1 pr-2 text-slate-600">{p.packageName}</td>
+                            <td className="py-1 pr-2 text-slate-500">{p.boundsText || '—'}</td>
+                            <td className="py-1 pr-2">
+                              <span
+                                className={
+                                  p.matchStatus === 'catalog_verified'
+                                    ? 'text-emerald-700'
+                                    : p.matchStatus === 'parametric_only'
+                                    ? 'text-blue-700'
+                                    : 'text-amber-700'
+                                }
+                              >
+                                {p.matchStatus === 'catalog_verified'
+                                  ? 'MPN verified'
+                                  : p.matchStatus === 'parametric_only'
+                                  ? 'parametric'
+                                  : 'pick part'}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           )}

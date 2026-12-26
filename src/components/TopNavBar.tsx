@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
+  Bot,
   ChevronDown,
   Code2,
   Cpu,
@@ -28,6 +29,8 @@ interface TopNavBarProps {
   onBuildPcb: () => void;
   isBuilding: boolean;
   isSaving: boolean;
+  agentOpen: boolean;
+  onToggleAgent: () => void;
   onOpenExport: () => void;
 }
 
@@ -51,6 +54,8 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   onBuildPcb,
   isBuilding,
   isSaving,
+  agentOpen,
+  onToggleAgent,
   onOpenExport,
 }) => {
   const [projectOpen, setProjectOpen] = useState(false);
@@ -255,6 +260,20 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
         >
           {isBuilding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Hammer className="w-3.5 h-3.5" />}
           <span>{isBuilding ? 'Building...' : 'Build (Monolithic PCB)'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleAgent}
+          className={`h-8 px-2.5 border text-[12px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+            agentOpen
+              ? 'border-slate-900 bg-slate-900 text-white'
+              : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+          }`}
+          title="Toggle AI Hardware Agent"
+        >
+          <Bot className={`w-3.5 h-3.5 ${agentOpen ? 'text-white' : 'text-slate-500'}`} />
+          <span className="hidden md:inline">AI Agent</span>
         </button>
 
         <button

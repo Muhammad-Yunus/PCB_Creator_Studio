@@ -312,6 +312,82 @@ export interface KiCadBuildStatus {
   pcbSource: string | null;
 }
 
+export interface AtopileBuildIssue {
+  code: string;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  file?: string;
+  line?: number;
+  hint?: string;
+}
+
+export interface AtopileArtifactInfo {
+  path: string;
+  size: number;
+  kind: 'pcb' | 'netlist' | 'bom' | 'gerber' | 'layout' | 'other';
+}
+
+export interface AtopileBuildStatus {
+  installed: boolean;
+  executable: string | null;
+  version: string | null;
+  requiredSpec: string;
+  target: string;
+  lastRunAt: string | null;
+  status: 'idle' | 'passed' | 'failed' | 'missing_cli';
+  durationMs: number | null;
+  exitCode: number | null;
+  issues: AtopileBuildIssue[];
+  artifacts: AtopileArtifactInfo[];
+  stdoutTail: string;
+  stderrTail: string;
+  installHint?: string;
+}
+
+export interface AtopileFileEntry {
+  path: string;
+  content: string;
+  kind: 'yaml' | 'main' | 'module';
+}
+
+export type AgentRole = 'user' | 'assistant';
+
+export type AgentActionType = 'update_ato_file' | 'update_dsl' | 'run_build' | 'run_ato_build';
+
+export interface AgentActionInput {
+  type: AgentActionType;
+  path?: string;
+  content?: string;
+  reason: string;
+}
+
+export interface AgentAppliedAction {
+  type: AgentActionType;
+  path?: string;
+  applied: boolean;
+  detail: string;
+}
+
+export interface AgentChatMessage {
+  id: string;
+  role: AgentRole;
+  text: string;
+  createdAt: string;
+  summary?: string;
+  actions?: AgentAppliedAction[];
+  proposedActions?: AgentActionInput[];
+  error?: boolean;
+}
+
+export interface AgentResponse {
+  reply: string;
+  summary: string;
+  proposedActions: AgentActionInput[];
+  appliedActions: AgentAppliedAction[];
+  state?: ProjectFullState;
+  model: string;
+}
+
 export interface ProjectFullState {
   project: ProjectSummary;
   dslCode: string;
@@ -322,6 +398,8 @@ export interface ProjectFullState {
   buildRuns: BuildRunRecord[];
   pinLocks: Record<number, boolean>;
   kicadStatus: KiCadBuildStatus;
+  atopileFiles: AtopileFileEntry[];
+  atopileStatus: AtopileBuildStatus;
 }
 
 export interface BackendCapabilities {
@@ -333,12 +411,121 @@ export interface BackendCapabilities {
   kicadSymbolDir?: string | null;
   kicadFootprintDir?: string | null;
   atopile: boolean;
+  atopileVersion?: string | null;
+  atopileExecutable?: string | null;
+  atopileReason?: string;
+  aiAgentReady?: boolean;
   compiler: string;
   projectsRoot: string;
+}
+
+export interface CrossProbeSelection {
+  moduleId?: string;
+  atoPath?: string;
+  netName?: string;
+  refDes?: string;
+  line?: number;
+  source?: 'canvas' | 'code' | 'constraints' | 'pcb' | 'agent';
+}
+
+export interface ConstraintCheckResult {
+  id: string;
+  moduleId: string;
+  atoPath: string;
+  target: string;
+  category: 'voltage' | 'passive' | 'frequency' | 'interface' | 'pcb';
+  expression: string;
+  status: 'pass' | 'warning' | 'fail';
+  measured?: string;
+  detail: string;
+}
+
+export interface SolvedPartEntry {
+  id: string;
+  moduleId: string;
+  atoPath: string;
+  refPrefix: string;
+  role: string;
+  value: string;
+  footprint: string;
+  packageName: string;
+  tolerance?: string;
+  boundsText?: string;
+  mpn?: string;
+  lcscId?: string;
+  matchStatus: 'catalog_verified' | 'parametric_only' | 'needs_selection';
+  note?: string;
+}
+
+export interface ConstraintSolverReport {
+  timestamp: string;
+  passCount: number;
+  warningCount: number;
+  failCount: number;
+  constraints: ConstraintCheckResult[];
+  parts: SolvedPartEntry[];
+}
+
+export interface DatasheetPinEntry {
+  pin: string;
+  name: string;
+  direction: 'input' | 'output' | 'bidirectional' | 'power' | 'ground' | 'passive';
+  description: string;
+}
+
+export interface DatasheetSupportPart {
+  refPrefix: 'R' | 'C' | 'L' | 'D' | 'Y' | 'J';
+  value: string;
+  packageHint: string;
+  purpose: string;
+}
+
+export interface DatasheetExtractionResult {
+  partName: string;
+  manufacturer: string;
+  packageName: string;
+  supplyVoltageRange: string;
+  summary: string;
+  pins: DatasheetPinEntry[];
+  requiredParts: DatasheetSupportPart[];
+  suggestedAtoPath: string;
+  suggestedAtoCode: string;
+  warnings: string[];
+  model: string;
+}
+
+export interface AgentLoopStepResult {
+  step: number;
+  errorsBefore: number;
+  warningsBefore: number;
+  errorsAfter: number;
+  warningsAfter: number;
+  summary: string;
+  actions: AgentAppliedAction[];
+}
+
+export interface AgentLoopResponse {
+  stoppedReason: 'clean' | 'no_actions' | 'max_steps' | 'error';
+  steps: AgentLoopStepResult[];
+  finalErrors: number;
+  finalWarnings: number;
+  state: ProjectFullState;
+  model: string;
+}
+
+export interface AtoAddResult {
+  ok: boolean;
+  packageSpec: string;
+  installed: boolean;
+  exitCode: number | null;
+  stdoutTail: string;
+  stderrTail: string;
+  message: string;
+  installHint?: string;
 }
 
 export type TopViewMode = 'design' | 'pin_planner' | 'code';
 export type LeftPaneTab = 'block' | 'code';
 export type RightPaneTab = 'schematic' | 'pcb';
 export type CanvasTool = 'select' | 'wire' | 'probe';
-export type BottomPanelTab = 'output' | 'terminal' | 'problems' | 'telemetry' | 'files';
+export type BottomPanelTab = 'output' | 'terminal' | 'problems' | 'constraints' | 'telemetry' | 'files';
