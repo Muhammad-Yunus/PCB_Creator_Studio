@@ -34,16 +34,7 @@ Connect electronic modules visually, sync bi-directionally with declarative Pyth
 
 ## Screenshots
 
-### Workspace — Block Design & Live KiCad Schematic
-![PCB Creator Studio Workspace](docs/app-workspace.png)
-
-### Verified KiCad Schematic Render
-![KiCad Schematic SVG Render](docs/kicad-schematic.png)
-
-### Monolithic PCB Layout & Copper Routing Verification
-| Full Board (`kicad-cli` SVG) | Trace & Via Inspection (301% Zoom) |
-| :---: | :---: |
-| ![KiCad PCB Full Board](docs/kicad-pcb-board.png) | ![KiCad PCB Copper Routing Zoom](docs/kicad-pcb-routing.png) |
+_Screenshots will be added after final verification._
 
 ---
 
@@ -109,11 +100,7 @@ flowchart LR
 
 ```text
 .
-├── docs/                           # Documentation screenshots & media
-│   ├── app-workspace.png
-│   ├── kicad-schematic.png
-│   ├── kicad-pcb-board.png
-│   └── kicad-pcb-routing.png
+├── docs/                           # Documentation assets (screenshots pending)
 ├── scripts/                        # Host dependency audit & installers
 │   ├── install.sh                  # Linux (Debian/Ubuntu/Mint)
 │   ├── install.ps1                 # Windows (PowerShell)
