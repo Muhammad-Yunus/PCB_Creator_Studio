@@ -723,12 +723,22 @@ export function runProjectBuild(slug: string): ProjectFullState {
     logBoth('success', `[atopile] Host \`ato${atoVerLabel} build\` PASSED in ${atoStatus.durationMs}ms (${atoStatus.artifacts.length} artifact(s)).`);
   } else if (atoStatus.status === 'failed') {
     logBoth('warn', `[atopile] Host \`ato${atoVerLabel} build\` exited with code ${atoStatus.exitCode} (${atoStatus.issues.length} issue(s)); continuing strict KiCad check.`);
-    const detailLines = atoStatus.issues.slice(0, 3).map((iss) => {
+    const detailLines = atoStatus.issues.slice(0, 4).map((iss) => {
       const loc = iss.file ? `${iss.file}${iss.line ? `:${iss.line}` : ''}: ` : '';
       return `${loc}${iss.message}`;
     });
-    if (detailLines.length === 0 && atoStatus.stderrTail) {
-      detailLines.push(atoStatus.stderrTail.split(/\r?\n/).find((l) => l.trim()) || atoStatus.stderrTail.slice(0, 220));
+    const rawTail = `${atoStatus.stderrTail || ''}\n${atoStatus.stdoutTail || ''}`
+      .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !/^[│╭╰─┌┐└┘═║╔╗╚╝]+$/.test(l));
+    if (
+      detailLines.length === 0 ||
+      detailLines.every((d) => d.includes('See stderr log for details'))
+    ) {
+      for (const line of rawTail.slice(-3)) {
+        detailLines.push(line.slice(0, 260));
+      }
     }
     for (const d of detailLines) {
       logBoth('warn', `[atopile]   ${d}`);

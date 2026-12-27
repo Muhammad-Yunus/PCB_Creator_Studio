@@ -176,8 +176,12 @@ function scanAtopileArtifacts(projectDir: string): AtopileArtifactInfo[] {
   return artifacts;
 }
 
+function stripAnsi(text: string): string {
+  return String(text || '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
 function parseAtopileDiagnostics(stdout: string, stderr: string): AtopileBuildIssue[] {
-  const combined = `${stdout}\n${stderr}`;
+  const combined = stripAnsi(`${stdout}\n${stderr}`);
   const issues: AtopileBuildIssue[] = [];
   const seen = new Set<string>();
 
@@ -186,7 +190,7 @@ function parseAtopileDiagnostics(stdout: string, stderr: string): AtopileBuildIs
     if (!line) continue;
 
     const isError =
-      /\b(ERROR|CRITICAL|FAIL(?:ED)?|BuildException|UserException|ParseError|SyntaxError|Traceback)\b/i.test(
+      /\b(ERROR|CRITICAL|FAIL(?:ED)?|BuildException|UserException|ParseError|SyntaxError|ValueError|VersionError|KeyError|AssertionError|Traceback|Exception|mismatch|not compatible|invalid|cannot|could not|no such)\b/i.test(
         line
       );
     const isWarn = !isError && /\b(WARNING|WARN)\b/i.test(line);
@@ -372,10 +376,17 @@ export function runAtopileBuild(
       message: `ato build exceeded timeout of ${BUILD_TIMEOUT_MS / 1000}s and was terminated.`,
     });
   } else if (exitCode !== 0 && parsedIssues.every((i) => i.severity !== 'error')) {
+    const rawTailLines = stripAnsi(`${stderr}\n${stdout}`)
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !/^[│╭╰─┌┐└┘═║╔╗╚╝]+$/.test(l));
+    const snippet = rawTailLines.slice(-3).join(' | ').slice(0, 320);
     parsedIssues.unshift({
       code: 'ATO_BUILD_FAILED',
       severity: 'error',
-      message: `ato build exited with code ${exitCode}. See stderr log for details.`,
+      message: snippet
+        ? `ato build exited with code ${exitCode}: ${snippet}`
+        : `ato build exited with code ${exitCode} (empty stdout/stderr).`,
     });
   }
 
