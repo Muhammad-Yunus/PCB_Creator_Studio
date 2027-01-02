@@ -644,9 +644,20 @@ async function startServer() {
     });
   }
 
-  const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`PCB Creator Studio backend running on http://0.0.0.0:${port}`);
+  const parseCliFlag = (flag: string): string | undefined => {
+    const eq = process.argv.find((a) => a.startsWith(`${flag}=`));
+    if (eq) return eq.slice(flag.length + 1);
+    const idx = process.argv.indexOf(flag);
+    return idx !== -1 ? process.argv[idx + 1] : undefined;
+  };
+  const cliPort = Number(parseCliFlag('--port'));
+  const port =
+    Number.isInteger(cliPort) && cliPort > 0 && cliPort <= 65535
+      ? cliPort
+      : Number(process.env.PORT) || 3001;
+  const host = parseCliFlag('--host') || '0.0.0.0';
+  app.listen(port, host, () => {
+    console.log(`PCB Creator Studio backend running on http://${host}:${port}`);
     console.log(`SQLite DB: data/pcb_studio.db | Projects root: ${PROJECTS_ROOT}`);
     console.log(`Host tools: python3=${capabilities.python3}, kicad-cli=${capabilities.kicadCli}${capabilities.kicadVersion ? ` (v${capabilities.kicadVersion})` : ''}, atopile=${capabilities.atopile}${capabilities.atopileVersion ? ` (v${capabilities.atopileVersion})` : ''}, aiAgent=${isAiAgentConfigured()}`);
   });

@@ -145,7 +145,7 @@ flowchart LR
 │   └── main.tsx
 ├── projects/                       # Generated/saved folder-based PCB projects
 ├── data/                           # Local SQLite database directory
-├── server.ts                       # Full-stack Express + Vite entry point (port 3000)
+├── server.ts                       # Full-stack Express + Vite entry point (port 3001)
 ├── metadata.json                   # App metadata & capabilities
 ├── .env.example                    # Environment variable template
 ├── .gitignore
@@ -228,23 +228,23 @@ npm install
 # Type-check with TypeScript
 npm run lint
 
-# Run full-stack development server (Express + Vite middleware on port 3000)
+# Run full-stack development server (Express + Vite middleware on port 3001)
 npm run dev
 
 # Build production frontend bundle (outputs dist/)
 npm run build
 
-# Start production server on port 3000
+# Start production server on port 3001
 npm start
 ```
 
-Open `http://localhost:3000` in your browser.
+Open `http://localhost:3001` in your browser.
 
 ---
 
 ## How to Deploy
 
-Because `server.ts` serves both the API routes and the built static frontend on port **`3000`**, you can deploy PCB Creator Studio to any Node.js `>= 22` host (VPS, Docker container, or Cloud Run):
+Because `server.ts` serves both the API routes and the built static frontend on port **`3001`**, you can deploy PCB Creator Studio to any Node.js `>= 22` host (VPS, Docker container, or Cloud Run):
 
 1. **Build the client bundle:**
    ```bash
@@ -253,7 +253,7 @@ Because `server.ts` serves both the API routes and the built static frontend on 
    ```
 2. **Set runtime environment variables:**
    - `NODE_ENV=production`
-   - `PORT=3000` (defaults to `3000`, binds to `0.0.0.0`)
+   - `PORT=3001` (defaults to `3001`, binds to `0.0.0.0`)
    - `GEMINI_API_KEY` (server-side secret — never expose to client)
    - `APP_URL`
    - `KICAD_CLI_PATH`, `KICAD_SYMBOL_DIR`, `KICAD_FOOTPRINT_DIR`, `ATO_CLI_PATH` (if installed in the runtime image/host)
